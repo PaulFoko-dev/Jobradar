@@ -514,6 +514,30 @@ def test_sealed_template_source_is_read_from_a_private_plain_copy(client, fake_r
         vault.lock()
 
 
+def test_currency_check_skips_a_columnar_cv_docx(client, fake_render):
+    seed_profile()
+    fake_render.render_cv = _render_with_docx_flag(fake_render, False)
+    application = create_archived_application(client)
+    response = render(client, application)
+    assert response.status_code == 200, response.text
+    document = response.json()["documents"][0]
+    assert document["ats"]["docx_checked"] is False
+    fake_render.ats_calls.clear()
+    tailoring.current_check(document["id"])
+    assert fake_render.ats_calls[-1]["docx_path"] is None, "le DOCX d'une mise en page en colonnes n'est pas relu"
+
+
+def _render_with_docx_flag(module, checked):
+    original = module.render_cv
+
+    def render_cv(*args, **kwargs):
+        result = original(*args, **kwargs)
+        result.docx_checked = checked
+        return result
+
+    return render_cv
+
+
 def test_original_docx_template_uses_the_template_map(client, fake_render):
     seed_profile()
     data = profile.load_profile()

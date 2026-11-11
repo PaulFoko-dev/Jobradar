@@ -1613,6 +1613,9 @@ def _render_one(render: Any, kind: str, content: dict, data: dict, application: 
                                         docx_path=Path(result.docx_path)
                                         if result.docx_path and getattr(result, "docx_checked", True) else None))
     ats["render_warnings"] = list(dict.fromkeys(str(item) for item in result.warnings if str(item).strip()))
+    # DOCX non contrôlé quand c'est une copie modifiable d'une mise en page en colonnes (le PDF est envoyé) :
+    # mémorisé pour que le contrôle de fraîcheur applique la même règle.
+    ats["docx_checked"] = bool(getattr(result, "docx_checked", True))
     paths = []
     for produced in (result.pdf_path, result.docx_path):
         if produced is None:
@@ -1753,9 +1756,10 @@ def current_check(document_id: int) -> dict:
     with _CURRENT_CHECKS_LOCK:
         if key in _CURRENT_CHECKS:
             return _CURRENT_CHECKS[key]
+    check_docx = docx is not None and docx.is_file() and (document.get("ats") or {}).get("docx_checked", True)
     report = _report_json(_render_module().ats_check(
         pdf, composition=document["composition"], identity=identity, offer_keywords=[], owned_keywords=[],
-        docx_path=docx if docx is not None and docx.is_file() else None))
+        docx_path=docx if check_docx else None))
     if report.get("ready"):
         result = {"ok": True, "message": None}
     else:
