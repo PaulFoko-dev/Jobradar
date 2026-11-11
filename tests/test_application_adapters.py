@@ -111,6 +111,23 @@ def test_address_city_and_region_are_still_filled() -> None:
     assert [item["value"] for item in fill_plan(fields, candidate, {})["values"]] == ["Meaux", "Seine-et-Marne"]
 
 
+def test_letter_goes_to_a_generic_attachment_when_no_letter_field_exists() -> None:
+    # Yello (EY) : « Resume » et « Additional Optional Attachment », aucun champ « lettre ».
+    fields = [Field(name="form[documents][1]", label="Resume", kind="file", required=True, selector="#cv"),
+              Field(name="form[documents][2]", label="Additional Optional Attachment", kind="file", required=False,
+                    selector="#extra")]
+    documents = {"cv": "/safe/CV.pdf", "lettre": "/safe/Lettre.pdf"}
+    plan = fill_plan(fields, {}, documents)
+    assert [(item["selector"], item["value"]) for item in plan["values"]] == [("#cv", "/safe/CV.pdf"),
+                                                                             ("#extra", "/safe/Lettre.pdf")]
+    dedicated = fields + [Field(name="cl", label="Cover letter", kind="file", required=False, selector="#cl")]
+    assert {item["selector"]: item["value"] for item in fill_plan(dedicated, {}, documents)["values"]} == {
+        "#cv": "/safe/CV.pdf", "#cl": "/safe/Lettre.pdf"}
+    transcript = [fields[0], Field(name="t", label="Additional transcript", kind="file", required=False,
+                                   selector="#t")]
+    assert [item["selector"] for item in fill_plan(transcript, {}, documents)["values"]] == ["#cv"]
+
+
 def test_sensitive_required_question_always_requires_user_decision() -> None:
     fields = adapter_for("smartrecruiters").parse(
         (FIXTURES / "smartrecruiters.html").read_text(encoding="utf-8")

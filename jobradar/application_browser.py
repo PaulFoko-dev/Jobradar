@@ -1,7 +1,6 @@
 """Exécution Playwright des adaptateurs de candidature, avec arrêt sûr avant envoi."""
 from __future__ import annotations
 
-import contextlib
 import json
 import logging
 import os
@@ -298,9 +297,19 @@ def _long_lived_context():
     return context
 
 
+def _held_copies_needed(key: str) -> bool:
+    """Copies gardées tant que la tentative attend l'utilisateur dans son onglet (ou est en cours)."""
+    try:
+        attempt = db.get_application_attempt(int(key.rsplit("-", 1)[1]))
+    except Exception:  # noqa: BLE001 - tentative introuvable : plus rien à garder
+        return False
+    return attempt["status"] in {"needs_user", "running"}
+
+
 def close_persistent_browser() -> None:
     """À appeler depuis le fil de la file, auquel Playwright sync est attaché."""
     global _PERSISTENT_MANAGER, _PERSISTENT_CONTEXT
+    private_io.release_all_held()  # le navigateur se ferme : plus aucun onglet ne lira les copies déchiffrées
     if _PERSISTENT_CONTEXT is not None:
         _close_quietly(_PERSISTENT_CONTEXT)
     if _PERSISTENT_MANAGER is not None:
@@ -1705,9 +1714,11 @@ def process(attempt: dict) -> None:
             "Le navigateur JobRadar est resté occupé pendant 10 min ; la candidature sera reprise plus tard."
         )
     outcome = None
-    # Documents chiffrés au repos : copies déchiffrées le temps du dépôt, dans un dossier privé supprimé ensuite.
-    copies = contextlib.ExitStack()
-    files = copies.enter_context(private_io.plain_copies(files))
+    # Documents chiffrés au repos : copies déchiffrées dans un dossier privé. Elles restent disponibles tant que
+    # l'onglet est laissé à l'utilisateur (le site lit souvent le fichier seulement à l'envoi), sinon supprimées.
+    held_key = f"tentative-{attempt['id']}"
+    private_io.release_stale_held(_held_copies_needed)
+    files = private_io.hold_plain_copies(held_key, files)
     try:
         lock_dir.mkdir(parents=True, exist_ok=True)
         settings = config.browser_settings()
@@ -1742,7 +1753,8 @@ def process(attempt: dict) -> None:
         raise BrowserUnavailable(str(exc)) from exc
     finally:
         browser_lock.release()
-        copies.close()
+        if not _held_copies_needed(held_key):
+            private_io.release_held(held_key)
         try:
             private_io.seal_tree(_proof_directory(attempt))  # captures et DOM écrits par le navigateur
         except Exception:  # noqa: BLE001 - jamais une cause d'échec de la candidature

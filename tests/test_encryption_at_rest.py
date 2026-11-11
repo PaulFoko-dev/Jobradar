@@ -86,6 +86,27 @@ def test_seal_tree_encrypts_browser_files_and_plain_copies_are_removed(vault_on)
     assert not copy.exists() and not copy.parent.exists()
 
 
+def test_held_copies_survive_the_robot_session_until_released(vault_on) -> None:
+    # Onglet laissé à l'utilisateur (EY / Yello) : le site lit le CV au moment de l'envoi, la copie doit exister.
+    proof = config.archive_dir() / "2026-11-11_EY" / "documents"
+    proof.mkdir(parents=True)
+    (proof / "cv.pdf").write_bytes(b"%PDF Zorglub")
+    private_io.seal_tree()
+    copies = private_io.hold_plain_copies("tentative-41", {"cv": str(proof / "cv.pdf")})
+    copy = Path(copies["cv"])
+    assert copy.read_bytes() == b"%PDF Zorglub" and copy.parent.name.startswith(private_io.HELD_PREFIX)
+    private_io.release_stale_held(lambda key: key == "tentative-41")  # toujours attendue : gardée
+    assert copy.exists()
+    again = Path(private_io.hold_plain_copies("tentative-41", {"cv": str(proof / "cv.pdf")})["cv"])
+    assert not copy.parent.exists() and again.exists(), "une reprise remplace l'ancienne copie"
+    private_io.release_stale_held(lambda key: False)  # envoyée ou annulée : supprimée
+    assert not again.parent.exists()
+    orphan = Path(private_io.hold_plain_copies("tentative-42", {"cv": str(proof / "cv.pdf")})["cv"]).parent
+    private_io._HELD.clear()  # arrêt brutal : le registre est perdu, le dossier reste
+    private_io.release_all_held(orphans=True)
+    assert not orphan.exists()
+
+
 def test_without_vault_nothing_changes(data_dir) -> None:
     path = config.archive_dir() / "x" / "f.txt"
     profile.atomic_write(path, b"clair")

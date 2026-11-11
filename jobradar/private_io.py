@@ -4,7 +4,9 @@ Dès que le coffre existe, toute écriture sous ces dossiers est chiffrée (``va
 déchiffre de façon transparente un fichier qui porte l'en-tête du coffre ; un fichier encore en clair est lu tel quel
 (migration progressive, données antérieures au coffre). Les fichiers produits directement par le navigateur
 (captures, PDF) sont scellés après coup par ``seal_tree``. Un document à déposer dans un formulaire est déchiffré
-dans un dossier temporaire privé (0700), supprimé dès la fin de la candidature.
+dans un dossier temporaire privé (0700), supprimé dès la fin de la candidature ; si l'onglet est laissé à
+l'utilisateur pour finir, la copie est gardée (``hold_plain_copies``) jusqu'à l'envoi, l'annulation, 12 h au plus
+ou l'arrêt du serveur : le site ne lit souvent le fichier qu'au moment de l'envoi.
 """
 from __future__ import annotations
 
@@ -12,6 +14,8 @@ import contextlib
 import os
 import shutil
 import tempfile
+import threading
+import time
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -119,3 +123,76 @@ def plain_copies(files: dict[str, str]) -> Iterator[dict[str, str]]:
         yield copies
     finally:
         shutil.rmtree(directory, ignore_errors=True)
+
+
+# Copies déchiffrées gardées pour un onglet confié à l'utilisateur : clé (ex. « tentative-41 ») -> (dossier, date).
+_HELD: dict[str, tuple[Path, float]] = {}
+_HELD_LOCK = threading.Lock()
+HELD_PREFIX = "jobradar-onglet-"  # distinct des copies de la durée d'un dépôt
+HELD_MAX_AGE_S = 12 * 3600
+
+
+def hold_plain_copies(key: str, files: dict[str, str]) -> dict[str, str]:
+    """Copies déchiffrées qui survivent à la session du robot, pour un onglet laissé ouvert à l'utilisateur.
+
+    Les copies précédentes de la même clé sont d'abord supprimées. À libérer par ``release_held``."""
+    release_held(key)
+    if not any(is_sealed(Path(path)) for path in files.values()):
+        return dict(files)
+    directory = Path(tempfile.mkdtemp(prefix=HELD_PREFIX))
+    os.chmod(directory, 0o700)
+    copies = {}
+    try:
+        for name, path in files.items():
+            target = directory / Path(path).name  # le site voit le vrai nom du fichier
+            target.write_bytes(read_bytes(Path(path)))
+            os.chmod(target, 0o600)
+            copies[name] = str(target)
+    except BaseException:
+        shutil.rmtree(directory, ignore_errors=True)
+        raise
+    with _HELD_LOCK:
+        _HELD[key] = (directory, time.time())
+    return copies
+
+
+def release_held(key: str) -> None:
+    with _HELD_LOCK:
+        held = _HELD.pop(key, None)
+    if held is not None:
+        shutil.rmtree(held[0], ignore_errors=True)
+
+
+def release_stale_held(still_needed) -> None:
+    """Supprime les copies dont l'onglet n'a plus besoin (``still_needed(clé)`` faux) ou trop anciennes."""
+    with _HELD_LOCK:
+        keys = list(_HELD)
+    for key in keys:
+        with _HELD_LOCK:
+            held = _HELD.get(key)
+        if held is None:
+            continue
+        expired = time.time() - held[1] > HELD_MAX_AGE_S
+        try:
+            needed = bool(still_needed(key))
+        except Exception:  # noqa: BLE001 - dans le doute, la copie est supprimée
+            needed = False
+        if expired or not needed:
+            release_held(key)
+
+
+def release_all_held(*, orphans: bool = False) -> None:
+    """Arrêt de la file : le navigateur se ferme, plus aucun onglet ne lira ces copies. Au démarrage
+    (``orphans``), les dossiers laissés par un arrêt brutal précédent sont aussi supprimés."""
+    with _HELD_LOCK:
+        keys = list(_HELD)
+    for key in keys:
+        release_held(key)
+    if not orphans:
+        return
+    for orphan in Path(tempfile.gettempdir()).glob(f"{HELD_PREFIX}*"):
+        try:
+            if orphan.is_dir() and orphan.stat().st_uid == os.getuid():
+                shutil.rmtree(orphan, ignore_errors=True)
+        except OSError:
+            continue

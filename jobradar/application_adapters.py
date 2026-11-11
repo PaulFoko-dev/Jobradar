@@ -618,6 +618,12 @@ COUNTRY_TERMS = ("country", "pays", "country of residence", "pays de residence")
 ADDRESS_LINE2_TERMS = ("line 2", "ligne 2", "address 2", "adresse 2", "complement", "suite", "apartment",
                        "appartement", "batiment")
 PROFILE_KINDS = {"text", "email", "tel", "url", "textarea", "number", "select", "radio", "listbox"}
+LETTER_FILE_TERMS = ("cover letter", "lettre", "motivation")
+GENERIC_ATTACHMENT_TERMS = ("additional", "optional attachment", "other document", "autre document",
+                            "autres documents", "piece jointe", "pieces jointes", "attachment", "supporting document",
+                            "document complementaire", "documents complementaires")
+NOT_LETTER_ATTACHMENT = ("transcript", "releve", "diplome", "diploma", "photo", "identite", "identity", "passport",
+                         "passeport", "portfolio", "certificat", "certificate")
 
 
 CONSENT_WORDS = ("j accepte", "i agree", "i accept", "consent", "conditions", "politique de confidentialite",
@@ -771,6 +777,12 @@ def fill_plan(fields: list[Field], candidate: dict, documents: dict[str, str], *
             elif sum(other.kind == "file" for other in fields) == 1:
                 # Seul dépôt du formulaire, sans libellé utile (« Drop files here », Workday) : le CV.
                 value, confidence, source = documents.get("cv"), 1.0, "document:cv"
+            elif (documents.get("lettre") and any(term in folded for term in GENERIC_ATTACHMENT_TERMS)
+                  and not any(term in folded for term in NOT_LETTER_ATTACHMENT)
+                  and not any(any(term in _fold(f"{other.name} {other.label}") for term in LETTER_FILE_TERMS)
+                              for other in fields if other.kind == "file")):
+                # « Additional Optional Attachment » (Yello) sans champ lettre dédié : la lettre de motivation.
+                value, confidence, source = documents["lettre"], 1.0, "document:lettre"
         elif not field.sensitive and field.kind in PROFILE_KINDS:
             for terms, candidate_value in known:
                 if candidate_value and any(term in folded for term in terms):

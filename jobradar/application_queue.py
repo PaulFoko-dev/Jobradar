@@ -64,6 +64,8 @@ class ApplicationQueue:
         self._thread = threading.Thread(target=self._work, name="jobradar-applications", daemon=True)
 
     def start(self) -> int:
+        from . import private_io
+        private_io.release_all_held(orphans=True)  # copies déchiffrées d'un arrêt précédent : onglets disparus
         recovered = db.recover_application_attempts()
         self._thread.start()
         self.wake()
