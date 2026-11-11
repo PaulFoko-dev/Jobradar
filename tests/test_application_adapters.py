@@ -18,7 +18,9 @@ def _candidate() -> dict:
 def test_adapter_extracts_only_real_form_controls(provider: str) -> None:
     fields = adapter_for(provider).parse((FIXTURES / f"{provider}.html").read_text(encoding="utf-8"))
     assert fields
-    assert all(field.name and field.selector.startswith('[name="') for field in fields)
+    # Une liste est visée par sa balise : un champ caché du même name la précède souvent (Rails, Yello).
+    assert all(field.name and field.selector.removeprefix("select").startswith('[name="') for field in fields)
+    assert all(field.selector.startswith("select[") for field in fields if field.kind == "select")
     assert all(field.kind != "submit" for field in fields)
     assert any(field.kind == "file" and field.required for field in fields)
 

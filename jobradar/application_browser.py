@@ -1,6 +1,7 @@
 """Exécution Playwright des adaptateurs de candidature, avec arrêt sûr avant envoi."""
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import os
@@ -536,6 +537,218 @@ def _choose_combobox_option(locator, value: str) -> str | None:
     return None
 
 
+# Listes Select2 (Yello/EY et de nombreux ATS) : la vraie <select> est masquée ; en mode AJAX elle ne contient que la
+# valeur choisie, et ses options n'existent que dans le menu que Select2 affiche à l'ouverture (pages de résultats
+# chargées au défilement). Le robot les lit en ouvrant chaque liste, sans rien choisir, puis choisit comme une
+# personne : ouvrir, taper dans la recherche, cliquer l'option.
+SELECT2_MAX_OPTIONS = 1500
+SELECT2_MAX_PAGES = 15
+SELECT2_JS = r"""el => el.tagName === 'SELECT' && el.classList.contains('select2-hidden-accessible')
+  && !!el.nextElementSibling && el.nextElementSibling.classList.contains('select2-container')"""
+SELECT2_PENDING_JS = r"""root => {
+  let next = root.ownerDocument.querySelectorAll('[data-jobradar-select2]').length;
+  return [...root.querySelectorAll('select.select2-hidden-accessible')]
+    .filter(el => !el.disabled && !el.hasAttribute('data-jobradar-options')
+      && [...el.options].filter(o => o.value !== '').every(o => o.selected)  // AJAX : seulement la valeur choisie
+      && el.nextElementSibling && el.nextElementSibling.classList.contains('select2-container')
+      && el.nextElementSibling.getClientRects().length > 0)
+    .map(el => {
+      if (!el.hasAttribute('data-jobradar-select2')) el.setAttribute('data-jobradar-select2', String(++next));
+      return el.getAttribute('data-jobradar-select2');
+    });
+}"""
+SELECT2_ITEMS_JS = r"""
+  const list = el.ownerDocument.querySelector('.select2-container--open .select2-results__options');
+  const items = list ? [...list.querySelectorAll('li.select2-results__option')].filter(li =>
+      li.getAttribute('role') !== 'group' && li.getAttribute('aria-disabled') !== 'true'
+      && !li.classList.contains('loading-results') && !li.classList.contains('select2-results__message')
+      && !li.classList.contains('select2-results__option--load-more')) : [];
+  const norm = li => li.innerText.replace(/\s+/g, ' ').trim();"""
+SELECT2_RESULTS_JS = r"""el => {""" + SELECT2_ITEMS_JS + r"""
+  if (!list) return null;
+  return {options: items.map(norm).filter(Boolean),
+          loading: !!list.querySelector('.loading-results, .select2-results__option--load-more'),
+          message: (list.querySelector('.select2-results__message')?.innerText || '').trim()};
+}"""
+SELECT2_SCROLL_JS = r"""el => {
+  const list = el.ownerDocument.querySelector('.select2-container--open .select2-results__options');
+  if (list) { list.scrollTop = list.scrollHeight; list.dispatchEvent(new Event('scroll')); }
+}"""
+SELECT2_CHOICE_JS = r"""(el, wanted) => {""" + SELECT2_ITEMS_JS + r"""
+  const li = items.find(item => norm(item) === wanted);
+  if (li) li.scrollIntoView({block: 'nearest'});
+  return li || null;
+}"""
+SELECT2_SEARCH_JS = r"""el => [...el.ownerDocument.querySelectorAll('.select2-container--open .select2-search__field')]
+  .find(input => input.getClientRects().length > 0 && !input.closest('.select2-search--hide')) || null"""
+SELECT2_CLOSE_JS = r"""el => { const $ = el.ownerDocument.defaultView.jQuery;
+  if (!$ || !$.fn || !$.fn.select2) return false;
+  try { $(el).select2('close'); return true; } catch (e) { return false; } }"""
+SELECT2_OPEN_JS = r"""el => !!el.ownerDocument.querySelector('.select2-container--open .select2-results__options')"""
+SELECT2_SELECTED_JS = r"""el => {
+  const texts = [...el.selectedOptions].map(option => option.text.replace(/\s+/g, ' ').trim());
+  const box = el.nextElementSibling;
+  if (box && box.classList.contains('select2-container')) {
+    // Valeur affichée par Select2 (liste simple ou étiquettes d'une liste multiple), sans la croix d'effacement.
+    box.querySelectorAll('.select2-selection__choice, .select2-selection--single .select2-selection__rendered')
+      .forEach(node => {
+        const shown = (node.getAttribute('title') || node.innerText || '').replace(/[×✕]/g, ' ').replace(/\s+/g, ' ').trim();
+        if (shown) texts.push(shown);
+      });
+  }
+  return texts;
+}"""
+
+
+def _is_select2(locator) -> bool:
+    try:
+        return bool(locator.evaluate(SELECT2_JS))
+    except PlaywrightError:
+        return False
+
+
+def _select2_handle(select):
+    """Zone cliquable de la liste Select2 qui suit la <select> masquée."""
+    return select.locator("xpath=following-sibling::span[contains(concat(' ', normalize-space(@class), ' '), "
+                          "' select2-container ')][1]//span[contains(concat(' ', normalize-space(@class), ' '), "
+                          "' select2-selection ')]").first
+
+
+def _select2_results(page, select, *, timeout_ms: int = 6_000) -> dict | None:
+    """Résultats du menu ouvert, une fois la recherche (« Searching… ») terminée."""
+    deadline = time.monotonic() + timeout_ms / 1000
+    state = None
+    while time.monotonic() < deadline:
+        state = select.evaluate(SELECT2_RESULTS_JS)
+        if state and (state["options"] or (state["message"] and not state["loading"])):
+            return state
+        page.wait_for_timeout(200)
+    return state
+
+
+def _select2_options(page, select) -> list[str]:
+    """Toutes les options du menu ouvert, pages suivantes comprises (défilement), sans rien choisir."""
+    state = _select2_results(page, select)
+    options = list((state or {}).get("options") or [])
+    for _ in range(SELECT2_MAX_PAGES):
+        if not state or not state["loading"] or not options or len(options) >= SELECT2_MAX_OPTIONS:
+            break
+        select.evaluate(SELECT2_SCROLL_JS)
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline:
+            page.wait_for_timeout(250)
+            state = select.evaluate(SELECT2_RESULTS_JS)
+            if not state or len(state["options"]) > len(options):
+                break
+        if not state or len(state["options"]) <= len(options):
+            break
+        options = state["options"]
+    return list(dict.fromkeys(options))[:SELECT2_MAX_OPTIONS]
+
+
+def _close_select2(page, select) -> None:
+    """Referme le menu : par Select2 lui-même (jQuery), sinon Échap hors d'une fenêtre modale (Échap fermerait
+    aussi la fenêtre qui contient le formulaire), sinon un second clic sur la liste."""
+    try:
+        if not select.evaluate(SELECT2_OPEN_JS) or select.evaluate(SELECT2_CLOSE_JS):
+            page.wait_for_timeout(150)
+            return
+        if not select.evaluate("el => !!el.closest('[role=dialog], dialog, .modal, [aria-modal=true]')"):
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(150)
+        if select.evaluate(SELECT2_OPEN_JS):
+            _select2_handle(select).click(timeout=2_000)
+            page.wait_for_timeout(150)
+    except PlaywrightError:
+        pass
+
+
+def _load_select2_options(page, root) -> int:
+    """Ouvre chaque liste Select2 encore vide pour lire ses options (repère ``data-jobradar-options``)."""
+    try:
+        pending = root.evaluate(SELECT2_PENDING_JS)
+    except PlaywrightError:
+        return 0
+    loaded = 0
+    for mark in pending:
+        select = root.locator(f'[data-jobradar-select2="{mark}"]').first
+        options: list[str] = []
+        try:
+            _select2_handle(select).click(timeout=3_000)
+            options = _select2_options(page, select)
+        except PlaywrightError:
+            options = []
+        finally:
+            _close_select2(page, select)
+        if not options:
+            continue  # liste qui exige une saisie, ou injoignable : relue à l'étape suivante
+        try:
+            select.evaluate("(el, options) => el.setAttribute('data-jobradar-options', JSON.stringify(options))",
+                            options)
+            loaded += 1
+        except PlaywrightError:
+            continue
+    return loaded
+
+
+def _with_select2_options(page, match, journal=None):
+    """Champs du formulaire complétés par les options des listes Select2, lues en ouvrant chaque liste."""
+    try:
+        root = page.locator(match.selector).first
+        loaded = _load_select2_options(page, root)
+        if not root.evaluate("el => el.querySelectorAll('[data-jobradar-options]').length"):
+            return match
+    except PlaywrightError:
+        return match
+    if loaded and journal is not None:
+        journal.note(f"Listes à recherche (Select2) ouvertes pour lire leurs options : {loaded}.")
+    fields = []
+    for field in match.fields:
+        if field.kind == "select":
+            try:
+                target = root.locator(field.selector)
+                raw = target.first.get_attribute("data-jobradar-options", timeout=2_000) if target.count() else None
+            except PlaywrightError:
+                raw = None
+            options = application_adapters.select2_options(raw) if raw else ()
+            if options and options != field.options:
+                field = dataclasses.replace(field, options=options)
+        fields.append(field)
+    return dataclasses.replace(match, fields=fields)
+
+
+def _choose_select2_option(page, select, value: str) -> str | None:
+    """Ouvre la liste, cherche la valeur (saisie dans sa recherche si besoin) et clique l'option qui correspond."""
+    _select2_handle(select).click(timeout=5_000)
+    try:
+        state = _select2_results(page, select)
+        chosen = best_option(value, (state or {}).get("options") or [])
+        if chosen is None:
+            # Longue liste paginée (écoles, pays) : la recherche du site fait venir l'option.
+            search = select.evaluate_handle(SELECT2_SEARCH_JS).as_element()
+            if search is not None:
+                search.fill(value)
+                page.wait_for_timeout(600)
+                state = _select2_results(page, select)
+                chosen = best_option(value, (state or {}).get("options") or [])
+                if chosen is None:
+                    search.fill("")
+                    search.type(value, delay=40)  # frappe réelle : certains sites n'écoutent que le clavier
+                    page.wait_for_timeout(900)
+                    state = _select2_results(page, select)
+                    chosen = best_option(value, (state or {}).get("options") or [])
+        if chosen is None:
+            return None
+        option = select.evaluate_handle(SELECT2_CHOICE_JS, chosen).as_element()
+        if option is None:
+            return None
+        option.click(timeout=5_000)
+        page.wait_for_timeout(300)
+        return chosen
+    finally:
+        _close_select2(page, select)
+
+
 def _fill(root, plan: dict) -> list[dict]:
     """Remplit ce qui est possible sans laisser un widget instable arrêter toute la session.
 
@@ -551,6 +764,12 @@ def _fill(root, plan: dict) -> list[dict]:
                 locator.set_input_files(item["value"])
             elif item["kind"] == "checkbox":
                 locator.set_checked(bool(item["value"]), timeout=5_000)
+            elif item["kind"] == "select" and _is_select2(locator):
+                chosen = _choose_select2_option(root.page, locator, str(item["value"]))
+                if chosen is None:
+                    issues.append({"label": item["label"], "reason": "option introuvable dans la liste"})
+                    continue
+                item["chosen"] = chosen
             elif item["kind"] == "select":
                 locator.select_option(label=item["value"])
             elif item["kind"] == "listbox":
@@ -729,8 +948,9 @@ def _verify_filled(root, plan: dict) -> list[dict]:
                 actual = str(item["value"]) if shown == str(item["value"]).strip() else shown
             elif item["kind"] == "select":
                 # Lu dans le DOM : une liste masquée sous un widget de recherche n'a pas de texte « visible ».
-                chosen = locator.evaluate("el => [...el.selectedOptions].map(option => option.text.trim())")
-                actual = str(item["value"]) if str(item["value"]).strip() in chosen else ", ".join(chosen)
+                chosen = locator.evaluate(SELECT2_SELECTED_JS)
+                wanted = {str(item["value"]).strip(), str(item.get("chosen") or "").strip()} - {""}
+                actual = str(item["value"]) if wanted & set(chosen) else ", ".join(chosen)
             elif item["kind"] == "radio":
                 chosen = root.locator(f'{item["selector"]}:checked')
                 actual = root.get_by_label(str(item["value"]), exact=True).is_checked() if chosen.count() else False
@@ -2451,6 +2671,7 @@ def _run_session(context, attempt: dict, provider: str, candidate: dict, files: 
             return None
         provider, match, page = located
         _claim_tab(page, attempt)
+        match = _with_select2_options(page, match, supervision.journal)
         if any(field.kind == "password" for field in match.fields):
             # Workday et d'autres demandent un compte au milieu du parcours : étape humaine, puis reprise.
             visible = page.locator("body").inner_text(timeout=5000).casefold()

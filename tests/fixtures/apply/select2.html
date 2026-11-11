@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<title>Candidature (listes Select2)</title>
+<style>
+  /* Reprise du masquage de Select2 4 : la vraie <select> reste dans le DOM, invisible. */
+  .select2-hidden-accessible { border: 0 !important; clip: rect(0 0 0 0) !important; height: 1px !important;
+    margin: -1px !important; overflow: hidden !important; padding: 0 !important; position: absolute !important;
+    width: 1px !important; }
+  .select2-container { display: inline-block; min-width: 300px; }
+  .select2-selection { display: block; min-height: 24px; border: 1px solid #888; cursor: pointer; }
+  .select2-dropdown { display: block; background: #fff; border: 1px solid #888; }
+  .select2-results__options { max-height: 160px; overflow-y: auto; margin: 0; padding: 0; list-style: none; }
+</style>
+</head>
+<body>
+<!-- Émulation minimale de Select2 4 (structure du DOM et comportements utiles au robot), sans réseau :
+     résultats « AJAX » différés, pages de 100 chargées au défilement, recherche, liste multiple, liste statique. -->
+<form data-jobradar-form>
+  <div class="control-group">
+    <label class="required" for="select_33">Université/École <span class="sr-only">required</span></label>
+    <select id="select_33" name="answers[33]" class="select2 required select2-hidden-accessible"
+            aria-required="true" data-source="schools"><option></option></select>
+  </div>
+  <div class="control-group">
+    <label class="required" for="select_35">Diplôme principal <span class="sr-only">required</span></label>
+    <select id="select_35" name="answers[35]" class="select2 required select2-hidden-accessible"
+            aria-required="true" data-source="degrees"><option></option></select>
+  </div>
+  <div class="control-group">
+    <label for="select_476">Emplacements préférés (ville)</label>
+    <select id="select_476" name="answers[476][]" multiple class="select2 select2-hidden-accessible"
+            data-source="cities"></select>
+  </div>
+  <div class="control-group">
+    <label for="pays">Pays de résidence</label>
+    <select id="pays" name="pays" class="select2 select2-hidden-accessible">
+      <option value="">Choisir</option><option value="fr">France</option><option value="be">Belgique</option>
+    </select>
+  </div>
+  <div class="control-group">
+    <label for="nom">Nom</label><input id="nom" name="nom" type="text">
+  </div>
+  <button type="submit">Envoyer</button>
+</form>
+<script>
+const DATA = {
+  schools: Array.from({length: 230}, (_, i) => `École ${String(i + 1).padStart(3, '0')}`).concat(['3iL Ingénieurs']),
+  degrees: ['Licence (FR)', 'Master 1 - Maîtrise (FR)', "Diplôme de Grande Ecole d'Ingénieur (FR)", 'Autre'],
+  cities: ['Bordeaux', 'Lyon', 'Paris La Défense', 'Paris'],
+};
+const PAGE = 100;
+window.requests = 0;
+function query(source, term, page) {
+  window.requests += 1;
+  const all = DATA[source].filter(text => text.toLowerCase().includes(term.toLowerCase()));
+  return new Promise(resolve => setTimeout(() => resolve({
+    items: all.slice(page * PAGE, (page + 1) * PAGE), more: (page + 1) * PAGE < all.length}), 250));
+}
+let openState = null;
+function close() {
+  if (!openState) return;
+  openState.dropdown.remove();
+  openState.box.classList.remove('select2-container--open');
+  openState = null;
+}
+function loadingItem(text) {
+  const li = document.createElement('li');
+  li.className = 'select2-results__option loading-results';
+  li.setAttribute('role', 'option');
+  li.setAttribute('aria-disabled', 'true');
+  li.textContent = text;
+  return li;
+}
+function load(reset) {
+  const state = openState;
+  const token = ++state.token;
+  if (reset) { state.page = 0; state.list.innerHTML = ''; }
+  state.list.querySelectorAll('.loading-results').forEach(li => li.remove());
+  state.list.appendChild(loadingItem(reset ? 'Searching…' : 'Loading more results…'));
+  const source = state.select.dataset.source;
+  const done = source ? query(source, state.term, state.page) : Promise.resolve({
+    items: [...state.select.options].filter(o => o.value).map(o => o.text)
+      .filter(text => text.toLowerCase().includes(state.term.toLowerCase())), more: false});
+  done.then(({items, more}) => {
+    if (openState !== state || token !== state.token) return;
+    state.list.querySelectorAll('.loading-results').forEach(li => li.remove());
+    if (!items.length && !state.page) {
+      state.list.innerHTML = '<li class="select2-results__option select2-results__message" role="alert">No results found</li>';
+      return;
+    }
+    for (const text of items) {
+      const li = document.createElement('li');
+      li.className = 'select2-results__option';
+      li.setAttribute('role', 'option');
+      li.setAttribute('aria-selected', 'false');
+      li.textContent = text;
+      state.list.appendChild(li);
+    }
+    state.page += 1;
+    state.more = more;
+    if (more) state.list.appendChild(loadingItem('Loading more results…'));
+  });
+}
+function choose(text) {
+  const {select, box} = openState;
+  let option = [...select.options].find(o => o.text === text && o.value);
+  if (!option) { option = new Option(text, 'id-' + text); select.appendChild(option); }
+  if (!select.multiple) [...select.options].forEach(o => { o.selected = false; });
+  option.selected = true;
+  if (select.multiple) {
+    const li = document.createElement('li');
+    li.className = 'select2-selection__choice';
+    li.title = text;
+    li.innerHTML = '<span class="select2-selection__choice__remove">×</span>' + text;
+    box.querySelector('.select2-search--inline').before(li);
+  } else {
+    box.querySelector('.select2-selection__rendered').innerHTML =
+      '<span class="select2-selection__clear">×</span><div>' + text + '</div>';
+  }
+  select.dispatchEvent(new Event('change', {bubbles: true}));
+  close();
+}
+function open(select, box) {
+  close();
+  box.classList.add('select2-container--open');
+  const dropdown = document.createElement('span');
+  dropdown.className = 'select2-container select2-container--default select2-container--open';
+  dropdown.innerHTML = '<span class="select2-dropdown">' + (select.multiple ? '' :
+    '<span class="select2-search select2-search--dropdown"><input class="select2-search__field" type="search"></span>') +
+    '<span class="select2-results"><ul class="select2-results__options" role="listbox"></ul></span></span>';
+  document.body.appendChild(dropdown);
+  const list = dropdown.querySelector('ul');
+  const search = select.multiple ? box.querySelector('.select2-search__field') : dropdown.querySelector('.select2-search__field');
+  openState = {select, box, dropdown, list, page: 0, term: '', more: false, token: 0};
+  search.value = '';
+  search.oninput = () => { openState.term = search.value; load(true); };
+  list.addEventListener('scroll', () => {
+    if (openState && openState.more && list.scrollTop + list.clientHeight >= list.scrollHeight - 5) {
+      openState.more = false;
+      load(false);
+    }
+  });
+  list.addEventListener('mouseup', event => {
+    const li = event.target.closest('li[role=option]');
+    if (li && li.getAttribute('aria-disabled') !== 'true' && !li.classList.contains('select2-results__message')) choose(li.textContent);
+  });
+  load(true);
+}
+document.addEventListener('keydown', event => { if (event.key === 'Escape') close(); });
+document.querySelectorAll('select.select2-hidden-accessible').forEach(select => {
+  const box = document.createElement('span');
+  box.className = 'select2 select2-container select2-container--default';
+  box.innerHTML = '<span class="selection"><span class="select2-selection select2-selection--' +
+    (select.multiple ? 'multiple' : 'single') + '" role="combobox" aria-haspopup="true" tabindex="0">' +
+    (select.multiple ? '<ul class="select2-selection__rendered"><li class="select2-search select2-search--inline">' +
+      '<input class="select2-search__field" type="text" aria-label="' + select.labels[0].innerText + '"></li></ul>'
+      : '<span class="select2-selection__rendered"></span>') + '</span></span>';
+  select.after(box);
+  box.querySelector('.select2-selection').addEventListener('click', event => {
+    if (event.target.classList.contains('select2-search__field') && openState && openState.select === select) return;
+    if (openState && openState.select === select) close(); else open(select, box);
+  });
+});
+</script>
+</body>
+</html>

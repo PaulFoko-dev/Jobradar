@@ -511,6 +511,8 @@ def _field(control: Tag, form: Tag) -> Field | None:
     input_type = str(control.get("type") or "text").lower()
     if control.name == "input" and input_type in {"hidden", "submit", "button", "reset", "image"}:
         return None
+    if "select2-search__field" in (control.get("class") or []):
+        return None  # champ de recherche interne d'une liste Select2 : la question est la <select> masquée
     # Sans name ni id (Flatchr, composants React), le moteur pose un repère data-jobradar-field.
     attribute = next((key for key in ("name", "id", "data-jobradar-field") if control.get(key)), None)
     if attribute is None:
@@ -528,6 +530,10 @@ def _field(control: Tag, form: Tag) -> Field | None:
     # Une option sans attribut value vaut son texte ; seule value="" marque l'invite « Choisir ».
     options = tuple(option.get_text(" ", strip=True) for option in control.select("option")
                     if option.get("value") != "" and option.get_text(strip=True))
+    if control.name == "select" and control.get("data-jobradar-options"):
+        # Liste Select2 en AJAX : la <select> ne contient que la valeur choisie ; le robot a lu les options
+        # en ouvrant la liste (repère data-jobradar-options).
+        options = select2_options(control.get("data-jobradar-options")) or options
     text = _fold(f"{name} {label}")
     sensitive = any(term in text for term in SENSITIVE_TERMS)
     required = control.has_attr("required") or control.get("aria-required") == "true"
@@ -537,12 +543,23 @@ def _field(control: Tag, form: Tag) -> Field | None:
     except (TypeError, ValueError):
         maxlength = None
     classification = classify_text_field(kind, name, label, sensitive)
-    # Un champ sans attribut name (dépôt de CV VINCI…) n'est joignable que par son id. Une case à cocher
-    # partage souvent son name avec un champ caché placé avant elle (Rails) : on vise la case elle-même.
-    prefix = 'input[type="checkbox"]' if kind == "checkbox" else ""
+    # Un champ sans attribut name (dépôt de CV VINCI…) n'est joignable que par son id. Une case à cocher ou une
+    # liste partage souvent son name avec un champ caché placé avant elle (Rails, Yello) : on vise le champ même.
+    prefix = {"checkbox": 'input[type="checkbox"]', "select": "select"}.get(kind, "")
     group = " ".join(str(control.get("data-jobradar-group") or "").split()) if kind == "checkbox" else ""
     return Field(f"{prefix}[{attribute}={_css_string(name)}]", name, label, kind, required, options, sensitive,
                  maxlength, classification, group)
+
+
+def select2_options(raw: object) -> tuple[str, ...]:
+    """Options d'une liste Select2 mémorisées par le robot (liste JSON de libellés), sans doublon."""
+    try:
+        loaded = json.loads(str(raw or "[]"))
+    except ValueError:
+        return ()
+    if not isinstance(loaded, list):
+        return ()
+    return tuple(dict.fromkeys(" ".join(str(item).split()) for item in loaded if str(item).strip()))
 
 
 MOTIVATION_TERMS = (

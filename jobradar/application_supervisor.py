@@ -66,7 +66,8 @@ SNAPSHOT_JS = r"""(limit) => {
   const rank = {dialog: 0, form: 1, main: 2, page: 3, header: 4, nav: 5, footer: 6};
   const nodes = [...document.querySelectorAll(
     'a[href],button,[role=button],[role=link],[role=checkbox],[role=radio],input,select,textarea,summary')]
-    .filter(el => !el.disabled && visible(el) && !['hidden'].includes((el.type || '').toLowerCase()));
+    .filter(el => !el.disabled && visible(el) && !['hidden'].includes((el.type || '').toLowerCase())
+      && !el.classList.contains('select2-search__field'));  // recherche interne d'une liste Select2
   const items = nodes.map((el, order) => ({el, order, container: containerOf(el)}))
     .sort((a, b) => (rank[a.container] - rank[b.container]) || (a.order - b.order))
     .slice(0, limit)
@@ -84,7 +85,14 @@ SNAPSHOT_JS = r"""(limit) => {
                     label: labelOf(el), name: clip(el.getAttribute('name') || el.id, 60),
                     required: el.required || el.getAttribute('aria-required') === 'true', container};
       if (tag === 'a') { try { item.href = new URL(el.href).pathname.slice(0, 120); } catch (e) { item.href = ''; } }
-      if (tag === 'select') item.options = [...el.options].filter(o => o.value !== '').map(o => clip(o.text, 60)).slice(0, 400);
+      if (tag === 'select') {
+        let options = [...el.options].filter(o => o.value !== '').map(o => o.text);
+        // Liste Select2 chargée à l'ouverture (AJAX) : options lues par le robot en ouvrant le menu.
+        if (el.hasAttribute('data-jobradar-options')) {
+          try { options = JSON.parse(el.getAttribute('data-jobradar-options')); } catch (e) { /* repère abîmé */ }
+        }
+        item.options = options.map(text => clip(text, 60)).filter(Boolean).slice(0, 400);
+      }
       if (type === 'checkbox' || type === 'radio') item.checked = el.checked;
       return item;
     }),

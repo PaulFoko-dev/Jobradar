@@ -312,3 +312,52 @@ def test_reformatted_phone_is_the_same_number() -> None:
     assert _same_phone(item, "7 63 95 67 80", "+33 7 63 95 67 80")
     assert not _same_phone(item, "07 63 95 67 81", "+33763956780")
     assert not _same_phone({"kind": "text", "source": "profil:email"}, "a", "b")
+
+
+def test_select2_lists_are_read_then_chosen_like_a_person() -> None:
+    """Yello/EY : listes Select2 vides tant qu'on ne les ouvre pas (AJAX, pages de 100 au défilement)."""
+    from pathlib import Path
+
+    from playwright.sync_api import sync_playwright
+
+    from jobradar import application_supervisor
+
+    fixture = Path(__file__).parent / "fixtures" / "apply" / "select2.html"
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        page = browser.new_page()
+        page.goto(fixture.as_uri())
+        match = application_browser._marked_match(page)
+        fields = {field.name: field for field in match.fields}
+        assert fields["answers[33]"].options == ()
+        assert not any(field.kind == "text" and "Emplacements" in field.label for field in match.fields), \
+            "le champ de recherche interne d'une liste Select2 n'est pas une question"
+
+        match = application_browser._with_select2_options(page, match)
+        fields = {field.name: field for field in match.fields}
+        schools = fields["answers[33]"].options
+        assert len(schools) == 231 and "3iL Ingénieurs" in schools, "pages suivantes chargées au défilement"
+        assert fields["answers[35]"].options[1] == "Master 1 - Maîtrise (FR)"
+        assert fields["answers[476][]"].options == ("Bordeaux", "Lyon", "Paris La Défense", "Paris")
+        assert fields["pays"].options == ("France", "Belgique"), "liste statique : options de la <select>"
+        assert page.locator(".select2-container--open").count() == 0, "chaque liste est refermée"
+        assert page.evaluate("document.querySelector('#select_33').value") == "", "rien n'est choisi en lisant"
+        snap = application_supervisor.snapshot(page)
+        school = next(item for item in snap["elements"] if item["name"] == "answers[33]")
+        assert "3iL Ingénieurs" in school["options"], "l'IA voit les options lues"
+        assert not any(item["tag"] == "input" and "Emplacements" in item["label"] for item in snap["elements"])
+        requests = page.evaluate("window.requests")
+        application_browser._with_select2_options(page, match)
+        assert page.evaluate("window.requests") == requests, "une liste déjà lue n'est pas rouverte"
+
+        form = page.locator(match.selector).first
+        plan = {"values": [
+            {"selector": fields[name].selector, "value": value, "kind": "select", "label": name, "source": "test"}
+            for name, value in (("answers[33]", "3iL Ingénieurs"), ("answers[35]", "Master 1 - Maîtrise (FR)"),
+                                ("answers[476][]", "Paris"), ("pays", "Belgique"))]}
+        assert application_browser._fill(form, plan) == []
+        assert application_browser._verify_filled(form, plan) == []
+        assert page.evaluate("[...document.querySelector('#select_476').selectedOptions].map(o => o.text)") == ["Paris"]
+        assert page.evaluate("document.querySelector('#pays').value") == "be"
+        assert page.locator(".select2-container--open").count() == 0
+        browser.close()
