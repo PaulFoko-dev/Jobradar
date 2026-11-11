@@ -13,7 +13,7 @@ from typing import Any
 
 from docx.document import Document as DocumentObject
 
-from . import chromium
+from . import chromium, page_fit
 from .common import (
     atomic_write_files,
     compact_text,
@@ -29,6 +29,8 @@ from .jobradar_html import DENSITIES, THEMES, Theme, cv_html, cv_html_theme, let
 from .latex import compile_pdf as compile_latex
 from .latex import cv_source as latex_cv_source
 from .latex import letter_source as latex_letter_source
+from .layout_docx import cv_layout_docx
+from .layout_html import column_boxes, cv_layout_html
 from .models import PdfTemplateMap, RenderError, RenderResult, TemplateMap
 from .template import fill_cv, fill_letter, finish, open_template
 
@@ -103,6 +105,15 @@ def _soffice_pdf(docx: bytes) -> bytes | None:
     return None
 
 
+def docx_bytes_to_pdf(document: DocumentObject, docx: bytes) -> bytes:
+    """PDF d'un DOCX tel quel : LibreOffice s'il est installé, sinon conversion interne imprimée par Chromium."""
+    pdf = _soffice_pdf(docx)
+    if pdf is None:
+        html = docx_to_html(document, title="", author="", language="fr")
+        pdf, _, _ = chromium.print_variants([html])
+    return chromium.remove_trailing_blank_page(pdf)
+
+
 def _original_pdf(document: DocumentObject, docx: bytes, *, title: str, author: str, language: str,
                   warnings: list[str]) -> bytes:
     pdf = _soffice_pdf(docx)
@@ -113,12 +124,46 @@ def _original_pdf(document: DocumentObject, docx: bytes, *, title: str, author: 
     return chromium.remove_trailing_blank_page(pdf)
 
 
-def _write(out_dir: Path, base_name: str, pdf: bytes, docx: bytes, warnings: list[str]) -> RenderResult:
+def _layout_render(layout: dict, composition: dict, identity: dict, *, title: str, name: str,
+                   warnings: list[str]) -> tuple[bytes, bytes, int, dict]:
+    """Rendu dans la mise en page du PDF de référence, ajusté pour remplir la page : espacements par colonne,
+    corps des caractères, puis contenu allégé (dernières puces, dernières compétences) si la page déborde encore."""
+    boxes = column_boxes(layout)
+    top, bottom = min(b["top"] for b in boxes), max(b["bottom"] for b in boxes)
+    fit = page_fit.Fit()
+    current = composition
+    removed: list[str] = []
+    pdf, pages = b"", 1
+    for _ in range(page_fit.MAX_ROUNDS + 6):
+        html = cv_layout_html(layout, current, identity, title=title, author=name, scale=fit.scale, space=fit.spaces)
+        pdf, pages, _ = chromium.print_variants([html])
+        fills = page_fit.measure_fill(pdf, boxes, top, bottom) if pages == 1 else {}
+        following = page_fit.next_fit(fit, fills, pages)
+        if following is not None:
+            fit = following
+            continue
+        if page_fit.overflows(fills, pages):
+            lighter = page_fit.lighter(current)
+            if lighter is None:
+                break
+            current, text = lighter
+            removed.append(text)
+            fit = page_fit.Fit(fit.scale, {index: min(1.0, value) for index, value in fit.spaces.items()})
+            continue
+        break
+    if removed:
+        warnings.append("Pour tenir sur une page, retiré : " + " ; ".join(f"« {text} »" for text in removed) + ".")
+    docx = cv_layout_docx(layout, current, identity, title=title, author=name, scale=fit.scale)
+    return pdf, docx, pages, current
+
+
+def _write(out_dir: Path, base_name: str, pdf: bytes, docx: bytes, warnings: list[str], *,
+           docx_checked: bool = True, composition: dict | None = None) -> RenderResult:
     name = safe_base_name(base_name)
     directory = ensure_output_dir(out_dir)
     pdf_path, docx_path = directory / f"{name}.pdf", directory / f"{name}.docx"
     atomic_write_files({pdf_path: pdf, docx_path: docx})
-    return RenderResult(pdf_path, docx_path, warnings)
+    return RenderResult(pdf_path, docx_path, warnings, docx_checked, composition)
 
 
 def _page_warning(pages: int, language: str, *, kind: str) -> list[str]:
@@ -164,6 +209,8 @@ def render_cv(
     name, _ = identity_parts(identity, language)
     title = document_title(composition, name)
     warnings: list[str] = []
+    docx_checked = True
+    rendered = composition
     if kind == "jobradar":
         variants = [cv_html(composition, identity, template_id, title=title, author=name, scale=scale)
                     for scale in DENSITIES]
@@ -182,6 +229,11 @@ def render_cv(
             pages, chosen = chromium.page_count(pdf), 0
         docx = cv_docx(composition, identity, "sobre-ats", title=title, author=name, scale=DENSITIES[chosen])
         warnings += _page_warning(pages, language, kind="cv")
+    elif kind == "personal-pdf" and isinstance(template_map, PdfTemplateMap) and template_map.layout:
+        pdf, docx, pages, rendered = _layout_render(template_map.layout, composition, identity, title=title,
+                                                    name=name, warnings=warnings)
+        warnings += template_map.issues + _page_warning(pages, language, kind="cv")
+        docx_checked = len(template_map.layout.get("columns") or []) <= 1
     elif kind == "personal-pdf":
         assert isinstance(template_map, PdfTemplateMap)
         theme = Theme("personal-pdf", "Modèle PDF personnel", "Approximation ATS du PDF importé",
@@ -205,7 +257,8 @@ def render_cv(
         pdf = _original_pdf(document, docx, title=title, author=name, language=language, warnings=warnings)
         warnings += _page_warning(chromium.page_count(pdf), language, kind="cv")
     pdf = chromium.with_metadata(pdf, title, name)
-    return _write(out_dir, base_name, pdf, docx, warnings)
+    return _write(out_dir, base_name, pdf, docx, warnings, docx_checked=docx_checked,
+                  composition=rendered if rendered is not composition else None)
 
 
 @_guarded

@@ -100,8 +100,9 @@ def test_reversed_sections_are_detected(tmp_path: Path, cv: dict, identity: dict
     printed = copy.deepcopy(cv)
     printed["sections"].reverse()
     report = _check(_pdf(tmp_path, _html(printed, identity)), cv, identity)
+    # L'ordre inattendu est signalé ; chaque rubrique reste lue dans son propre bloc, donc lisible.
     assert "section_order" in _codes(report)
-    assert report.readability < 95
+    assert report.readability >= 95
 
 
 def test_two_column_layout_is_detected(tmp_path: Path, cv: dict, identity: dict) -> None:
@@ -111,8 +112,10 @@ def test_two_column_layout_is_detected(tmp_path: Path, cv: dict, identity: dict)
     html = html.replace("<section class='keep'><h2>Formation", "</div><div><section><h2>Formation").replace(
         "</body>", "</div></div></body>")
     report = _check(_pdf(tmp_path, html), cv, identity)
+    # Les colonnes sont signalées, mais lues colonne par colonne (comme un ATS qui les reconnaît) : un CV à deux
+    # colonnes reproduit depuis un modèle de l'utilisateur reste lisible et peut être envoyé.
     assert "layout_columns" in _codes(report)
-    assert report.readability < 95 and report.ready is False
+    assert report.readability >= 95 and report.ready is True
 
 
 def test_text_in_image_is_detected(tmp_path: Path, cv: dict, identity: dict) -> None:

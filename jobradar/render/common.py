@@ -53,12 +53,25 @@ SECTION_ALIASES = {
         "projets personnels",
         "projets académiques",
         "réalisations",
+        "projets & expériences académiques",
+        "projets et expériences académiques",
+        "projets académiques & personnels",
+        "projets académiques et personnels",
+        "projets personnels & académiques",
+        "projets personnels et académiques",
+        "expériences académiques",
+        "projets & réalisations",
+        "projets et réalisations",
         "projects",
         "project",
         "personal projects",
         "academic projects",
+        "projects & academic experience",
+        "academic projects & experience",
     ),
-    "education": ("formation", "formations", "études", "cursus", "diplômes", "education", "academic background"),
+    "education": ("formation", "formations", "études", "cursus", "diplômes", "diplômes et formations",
+                  "diplômes & formations", "formations et diplômes", "formations & diplômes", "formation et diplômes",
+                  "parcours académique", "éducation", "education", "academic background", "education & training"),
     "certification": ("certification", "certifications", "certificats", "certificates", "licenses and certifications"),
     "language": ("langue", "langues", "languages", "language"),
     "skills": (
@@ -66,10 +79,21 @@ SECTION_ALIASES = {
         "compétences",
         "compétences techniques",
         "savoir-faire",
+        "compétences clés",
+        "compétences techniques et outils",
+        "compétences techniques & outils",
+        "hard skills",
         "skills",
         "technical skills",
         "core skills",
+        "key skills",
     ),
+    # Rubriques conservées telles quelles (hors composition) : coordonnées, qualités, centres d'intérêt.
+    "contact": ("contact", "contacts", "coordonnées", "me contacter", "contact details", "contact information"),
+    "qualities": ("soft skills", "qualités", "qualités professionnelles", "qualités personnelles", "savoir-être",
+                  "atouts", "personal skills", "interpersonal skills", "strengths"),
+    "interests": ("centres d'intérêt", "centre d'intérêt", "intérêts", "loisirs", "hobbies", "interests",
+                  "hobbies & interests", "activités"),
     "summary": ("profil", "profil professionnel", "résumé", "à propos", "summary", "profile", "about me"),
 }
 
@@ -117,7 +141,8 @@ def escaped(value: object) -> str:
 
 def normalize(value: object) -> str:
     """Forme de comparaison : sans accents, minuscules, ponctuation réduite à des espaces."""
-    text = unicodedata.normalize("NFKD", string_value(value)).encode("ascii", "ignore").decode("ascii")
+    text = re.sub(r"[^\w]+", " ", string_value(value))  # ponctuation Unicode (tirets, guillemets…) -> espace
+    text = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode("ascii")
     return " ".join(re.sub(r"[^a-z0-9]+", " ", text.casefold()).split())
 
 
@@ -161,6 +186,96 @@ def format_date(value: object) -> str:
     return f"{month}/{year}" if month else year
 
 
+_MONTHS_ABBR_FR = ("janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.", "déc.")
+_MONTHS_ABBR_EN = ("Jan.", "Feb.", "Mar.", "Apr.", "May", "Jun.", "Jul.", "Aug.", "Sep.", "Oct.", "Nov.", "Dec.")
+_MONTH_WORD_RE = re.compile(
+    r"\b(janv(?:ier)?|f[ée]vr(?:ier)?|mars|avr(?:il)?|mai|juin|juil(?:let)?|ao[uû]t|sept(?:embre)?|oct(?:obre)?|"
+    r"nov(?:embre)?|d[ée]c(?:embre)?|jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|"
+    r"aug(?:ust)?|sep(?:tember)?|nov(?:ember)?|dec(?:ember)?)\.?(?=\s|$|[,;)])",
+    re.IGNORECASE,
+)
+_SHORT_MONTHS = {"mars", "mai", "juin", "aout", "août", "may", "june", "july"}
+
+
+def detect_date_style(samples: list[str]) -> dict:
+    """Façon d'écrire les périodes dans un modèle : « De mars 2024 à août 2024 », « Mars – Août 2024 », « 2025–2026 »,
+    « 03/2024 – 08/2024 »… Le style par défaut (sans modèle) est numérique."""
+    style: dict = {"months": "numeric", "case": "lower", "abbreviated": True, "prefix": "", "joiner": " – ",
+                   "year_joiner": " – ", "same_year_once": False}
+    months = [m for sample in samples for m in _MONTH_WORD_RE.findall(sample)]
+    if months:
+        style["months"] = "name"
+        informative = [m for m in months if m.rstrip(".").casefold() not in _SHORT_MONTHS]
+        style["abbreviated"] = any(m.endswith(".") or len(m) <= 4 for m in informative) if informative else True
+        style["case"] = "title" if any(m[0].isupper() for m in months) else "lower"
+    for sample in samples:
+        prefix = re.match(r"^\s*(de|du|from)\s+", sample, re.IGNORECASE)
+        if prefix:
+            style["prefix"] = prefix.group(1) + " "
+        joiner = re.search(r"(?:\d{4}|[a-zéû]\.?)\s*(à|au|to|–|—|-)\s*(?=\d|[A-Za-zéû])", sample, re.IGNORECASE)
+        if joiner and _MONTH_WORD_RE.search(sample):
+            token = joiner.group(1)
+            spaced = " " in joiner.group(0)
+            style["joiner"] = f" {token} " if (token.isalpha() or spaced) else token
+        years = re.search(r"(?:19|20)\d{2}(\s*)([–—\-]|à|to)(\s*)(?:19|20)\d{2}", sample, re.IGNORECASE)
+        if years and not _MONTH_WORD_RE.search(sample):
+            token = years.group(2)
+            style["year_joiner"] = f" {token} " if (token.isalpha() or years.group(1) or years.group(3)) else token
+        if re.search(r"[a-zéû]\.?\s*(?:–|—|-|à|to)\s*[a-zéû]+\.?\s+(?:19|20)\d{2}", sample, re.IGNORECASE) \
+                and not re.search(r"\d{4}\s*(?:–|—|-|à|to)", sample):
+            style["same_year_once"] = True
+    return style
+
+
+def _month_name(month: int, language: str, style: dict) -> str:
+    names = (_MONTHS_EN if language == "en" else _MONTHS_FR)
+    short = (_MONTHS_ABBR_EN if language == "en" else _MONTHS_ABBR_FR)
+    text = short[month - 1] if style.get("abbreviated", True) else names[month - 1]
+    return text[0].upper() + text[1:] if style.get("case") == "title" else text.lower()
+
+
+def format_period_styled(start: object, end: object, language: str, style: dict | None) -> str:
+    """Période écrite comme dans le modèle de l'utilisateur ; sans style ou en style numérique, ``format_period``."""
+    if not style or style.get("months") != "name":
+        if style and style.get("year_joiner") and style["year_joiner"] != " – ":
+            start_text, end_text = format_date(start), format_date(end)
+            if re.fullmatch(r"\d{4}", start_text) and re.fullmatch(r"\d{4}", end_text):
+                return f"{start_text}{style['year_joiner']}{end_text}"
+        return format_period(start, end, language)
+    parsed = []
+    for value in (start, end):
+        text = compact_text(value)
+        match = re.fullmatch(r"(\d{4})(?:-(\d{2}))?", text)
+        parsed.append((int(match.group(1)), int(match.group(2)) if match.group(2) else None) if match else text or None)
+    first, second = parsed
+    if first is None and second is None:
+        return ""
+    if isinstance(first, tuple) and isinstance(second, tuple) and first[1] is None and second[1] is None:
+        return f"{first[0]}{style.get('year_joiner', ' – ')}{second[0]}" if first[0] != second[0] else str(first[0])
+
+    def render(item: object, with_year: bool = True) -> str:
+        if item is None:
+            label = current_label(language)
+            return label if style.get("case") == "title" else label.lower()
+        if not isinstance(item, tuple):
+            return str(item)
+        year, month = item
+        if month is None:
+            return str(year)
+        return f"{_month_name(month, language, style)} {year}" if with_year else _month_name(month, language, style)
+
+    joiner = style.get("joiner", " – ")
+    if first is None:
+        return style.get("prefix", "") + render(second)
+    same_year = (isinstance(first, tuple) and isinstance(second, tuple) and first[0] == second[0]
+                 and first[1] is not None and second[1] is not None)
+    if same_year and style.get("same_year_once"):
+        return f"{style.get('prefix', '')}{render(first, False)}{joiner}{render(second)}"
+    if first == second:
+        return style.get("prefix", "") + render(first)
+    return f"{style.get('prefix', '')}{render(first)}{joiner}{render(second)}"
+
+
 def current_label(language: str) -> str:
     return "Present" if language == "en" else "Aujourd'hui"
 
@@ -202,6 +317,9 @@ class Entry:
     details: list[str] = field(default_factory=list)
     bullets: list[str] = field(default_factory=list)
     tech: list[str] = field(default_factory=list)  # technologies et lien d'un projet ou d'un poste
+    start: str = ""  # dates brutes (AAAA ou AAAA-MM), pour les modèles qui écrivent les périodes autrement
+    end: str = ""
+    links: dict[str, str] = field(default_factory=dict)  # texte affiché -> adresse, pour les liens cliquables
 
 
 @dataclass(frozen=True)
@@ -210,6 +328,8 @@ class SectionView:
     title: str
     entries: list[Entry] = field(default_factory=list)
     lines: list[tuple[str, str]] = field(default_factory=list)  # (libellé, texte) pour compétences et langues
+    items: list[tuple[str, str]] = field(default_factory=list)  # langues : (nom, niveau), une par ligne
+    groups: list[tuple[str, list[str]]] = field(default_factory=list)  # compétences : (intitulé, compétences)
 
 
 def _texts(values: object) -> list[str]:
@@ -222,7 +342,8 @@ def _bullets(item: dict) -> list[str]:
     bullets = item.get("bullets")
     if not isinstance(bullets, list):
         return []
-    return [text for text in (compact_text(b.get("text")) for b in bullets if isinstance(b, dict)) if text]
+    texts = [text for text in (compact_text(b.get("text")) for b in bullets if isinstance(b, dict)) if text]
+    return list(dict.fromkeys(texts))  # une puce répétée mot pour mot n'est rendue qu'une fois
 
 
 def _entry(section_type: str, item: dict, language: str) -> Entry | None:
@@ -238,17 +359,22 @@ def _entry(section_type: str, item: dict, language: str) -> Entry | None:
         if technologies:
             tech.append(f"Technologies{colon(language)}{', '.join(technologies)}")
         link = compact_text(fields.get("link"))
+        links: dict[str, str] = {}
         if link:
             tech.append(f"{'Link' if language == 'en' else 'Lien'}{colon(language)}{display_url(link)}")
+            if re.match(r"^(https?://|www\.)", link, re.IGNORECASE):
+                links[display_url(link)] = link if link.casefold().startswith("http") else f"https://{link}"
         period = format_period(fields.get("start"), fields.get("end"), language)
-        return Entry(title, subtitle, period, [], _bullets(item), tech) if title or subtitle else None
+        return Entry(title, subtitle, period, [], _bullets(item), tech, compact_text(fields.get("start")),
+                     compact_text(fields.get("end")), links) if title or subtitle else None
     if section_type == "education":
         title = compact_text(fields.get("degree") or fields.get("title"))
         school = compact_text(fields.get("school") or fields.get("organization"))
         subtitle = " · ".join(part for part in (school, compact_text(fields.get("location"))) if part)
         details = [compact_text(fields.get("details"))] if compact_text(fields.get("details")) else []
         period = format_period(fields.get("start"), fields.get("end"), language)
-        return Entry(title, subtitle, period, details, _bullets(item)) if title or subtitle else None
+        return Entry(title, subtitle, period, details, _bullets(item), [], compact_text(fields.get("start")),
+                     compact_text(fields.get("end"))) if title or subtitle else None
     if section_type == "certification":
         title = compact_text(fields.get("name") or fields.get("title"))
         issuer = compact_text(fields.get("issuer") or fields.get("organization"))
@@ -271,6 +397,7 @@ def section_views(composition: dict) -> list[SectionView]:
         title = section_title(section_type, language)
         if section_type == "skills":
             lines: list[tuple[str, str]] = []
+            grouped: list[tuple[str, list[str]]] = []
             groups = section.get("groups")
             for group in groups if isinstance(groups, list) else []:
                 if not isinstance(group, dict):
@@ -280,21 +407,24 @@ def section_views(composition: dict) -> list[SectionView]:
                 texts = [text for text in texts if text]
                 if texts:
                     lines.append((compact_text(group.get("label")), ", ".join(texts)))
+                    grouped.append((compact_text(group.get("label")), texts))
             if lines:
-                views.append(SectionView(section_type, title, lines=lines))
+                views.append(SectionView(section_type, title, lines=lines, groups=grouped))
             continue
         items = section.get("items")
         items = [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
         if section_type == "language":
             parts = []
+            pairs: list[tuple[str, str]] = []
             for item in items:
                 fields = item.get("fields") if isinstance(item.get("fields"), dict) else {}
                 name = compact_text(fields.get("name") or fields.get("title"))
                 level = compact_text(fields.get("level"))
                 if name:
                     parts.append(f"{name}{colon(language)}{level}" if level else name)
+                    pairs.append((name, level))
             if parts:
-                views.append(SectionView(section_type, title, lines=[("", " · ".join(parts))]))
+                views.append(SectionView(section_type, title, lines=[("", " · ".join(parts))], items=pairs))
             continue
         entries = [entry for entry in (_entry(section_type, item, language) for item in items) if entry is not None]
         if entries:

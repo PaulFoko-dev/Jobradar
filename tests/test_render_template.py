@@ -64,7 +64,7 @@ def test_simple_template_is_mapped_and_compatible(tmp_path: Path) -> None:
         ("education", "Formation"),
         ("skills", "Compétences"),
         ("language", "Langues"),
-        ("other", "Centres d'intérêt"),
+        ("interests", "Centres d'intérêt"),  # rubrique reconnue et conservée telle quelle
     ]
     assert mapping.sections[1]["style"]["heading"]["paragraph_style"] == "Heading 1"
     assert mapping.sections[1]["style"]["content"]["font"]["name"] == "Georgia"
@@ -115,7 +115,8 @@ def test_two_column_table_is_flagged_and_filled_in_its_cells(tmp_path: Path) -> 
     assert "Détection : Splunk (avancé)" in left.text and "Analyste SOC (alternance)" not in left.text
     assert "Analyste SOC (alternance)" in right.text and "Ancien" not in right.text
     assert any("risques pour les ATS" in warning for warning in result.warnings)
-    assert report.readability < 95 and report.ready is False
+    # Colonnes signalées mais lues colonne par colonne : le document reste lisible.
+    assert report.readability >= 95
     assert "layout_columns" in {issue["code"] for issue in report.issues}
 
 

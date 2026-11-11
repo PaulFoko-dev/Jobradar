@@ -205,8 +205,8 @@ def _check_template(template: object, data: dict) -> None:
             raise CompositionError("Seul un document de base DOCX peut servir de modèle d'origine.")
     if template["kind"] == "personal-pdf":
         source = next((item for item in data["sources"] if item.get("id") == template.get("id")), None)
-        if source is None or source.get("format") != "pdf":
-            raise CompositionError("Seul un document de base PDF peut servir de modèle graphique approché.")
+        if source is None or source.get("format") not in {"pdf", "docx"}:
+            raise CompositionError("Seul un document de base PDF ou DOCX peut servir de modèle de mise en page.")
 
 
 def _check_section(section: object, ctx: _Context, seen: set[str]) -> None:
@@ -904,10 +904,11 @@ def _base_choice(data: dict, offer: dict, kind: str, requested: str | None, lang
 
 
 def _default_template(base: dict | None, label: str, notes: list[str]) -> dict:
-    if base and base.get("format") == "docx":
+    if base and base.get("format") == "docx" and base.get("kind") == "lettre":
         return {"kind": "original", "id": base["id"]}
-    if base and base.get("format") == "pdf":
-        notes.append(f"{label} utilise une reproduction ATS approchée du style du PDF de base.")
+    if base and base.get("format") in {"docx", "pdf"}:
+        notes.append(f"{label} reprend la mise en page du document de base (colonnes, couleurs, polices), "
+                     "ajustée pour remplir la page.")
         return {"kind": "personal-pdf", "id": base["id"]}
     if base:
         notes.append(f"{label} de base n'est pas un DOCX : son modèle ne peut pas encore être conservé, "
@@ -1520,13 +1521,48 @@ def _base_name(application: dict, identity: dict, kind: str) -> str:
     return archive.portable_name(f"{name}_{'CV' if kind == 'cv' else 'Lettre'}_{company}")
 
 
+_CONTRACT_LABELS = (
+    (re.compile(r"intern|stage|stagiaire", re.I), "Stage"),
+    (re.compile(r"apprentice|alternan|apprentissage|professionnalisation", re.I), "Alternance"),
+    (re.compile(r"\bvie\b", re.I), "VIE"), (re.compile(r"freelance|contractor|ind[ée]pendant", re.I), "Freelance"),
+    (re.compile(r"temporary|\bcdd\b|fixed[- ]term|durée déterminée", re.I), "CDD"),
+    (re.compile(r"full[ -]?time|permanent|\bcdi\b", re.I), "CDI"),
+)
+
+
+def contract_label(raw: object) -> str:
+    """Libellé court du type de contrat (« Stage », « Alternance »…), comme dans l'interface."""
+    text = " ".join(str(raw or "").split())
+    if not text or text.casefold() in {"non précisé", "contract"}:
+        return ""
+    for pattern, label in _CONTRACT_LABELS:
+        if pattern.search(text):
+            return label
+    return text if len(text) <= 30 else ""
+
+
+def _target(application: dict) -> dict:
+    """Cible de la candidature (contrat, entreprise), pour les modèles qui affichent une ligne « Stage — X ».
+    Le type de contrat vient de l'offre archivée (analyse de l'IA, sinon annonce)."""
+    contract = application.get("contract")
+    if not contract and application.get("id") is not None:
+        try:
+            offer = _snapshot(int(application["id"]))
+            analysis = offer.get("analysis") if isinstance(offer.get("analysis"), dict) else {}
+            contract = analysis.get("contract") or offer.get("contract")
+        except Exception:  # offre non archivée : la ligne affiche alors l'entreprise seule
+            contract = ""
+    return {"contract": contract_label(contract), "company": " ".join(str(application.get("company") or "").split())}
+
+
 def _render_one(render: Any, kind: str, content: dict, data: dict, application: dict, keywords: list[str],
                 out_dir: Path) -> tuple[list[Path], dict]:
     """Rendu d'un document puis contrôle ATS ; les fichiers produits sont ramenés dans ``out_dir``."""
     renderer = render.render_cv if kind == "cv" else render.render_letter
     error = getattr(render, "RenderError", None)
+    rendered = dict(content) | ({"target": _target(application)} if kind == "cv" else {})
     try:
-        result = renderer(content, data["identity"], template=content["template"],
+        result = renderer(rendered, data["identity"], template=content["template"],
                           template_map=_template_map(render, content["template"]), out_dir=out_dir,
                           base_name=_base_name(application, data["identity"], kind))
     except Exception as exc:
@@ -1535,9 +1571,14 @@ def _render_one(render: Any, kind: str, content: dict, data: dict, application: 
         raise
     ctx = _context(data, keywords)
     owned = [keyword for keyword in keywords if keyword not in ctx.absent and keyword not in ctx.unknown]
+    final = getattr(result, "composition", None)  # composition allégée pour tenir sur la page, le cas échéant
+    if isinstance(final, dict):
+        content.clear()
+        content.update(final)
     ats = _report_json(render.ats_check(Path(result.pdf_path), composition=content, identity=data["identity"],
                                         offer_keywords=keywords, owned_keywords=owned,
-                                        docx_path=Path(result.docx_path) if result.docx_path else None))
+                                        docx_path=Path(result.docx_path)
+                                        if result.docx_path and getattr(result, "docx_checked", True) else None))
     ats["render_warnings"] = list(dict.fromkeys(str(item) for item in result.warnings if str(item).strip()))
     paths = []
     for produced in (result.pdf_path, result.docx_path):
@@ -1745,11 +1786,14 @@ def list_templates() -> list[dict]:
     templates = [template | {"kind": template.get("kind", "jobradar")}
                  for template in _render_module().list_templates()]
     for source in profile.load_profile()["sources"]:
+        document = "CV" if source.get("kind") == "cv" else "lettre"
         if source.get("format") == "docx":
-            templates.append({"id": source["id"], "name": source["name"], "description": "Modèle d'origine (DOCX)",
-                              "ats": None, "kind": "original"})
-        elif source.get("format") == "pdf":
+            templates.append({"id": source["id"], "name": f"{source['name']} (DOCX rempli en place)",
+                              "description": f"Fichier DOCX de la {document} de base, texte remplacé paragraphe par "
+                                             "paragraphe", "ats": None, "kind": "original", "for": source.get("kind")})
+        if source.get("format") in {"pdf", "docx"} and source.get("kind") == "cv":
             templates.append({"id": source["id"], "name": source["name"],
-                              "description": "Style du PDF reproduit en version ATS éditable",
-                              "ats": None, "kind": "personal-pdf"})
+                              "description": "Mise en page du CV de base reproduite (colonnes, couleurs, polices, "
+                                             "puces), ajustée pour remplir la page",
+                              "ats": None, "kind": "personal-pdf", "for": "cv"})
     return templates

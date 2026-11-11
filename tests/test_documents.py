@@ -493,4 +493,5 @@ def test_original_docx_template_uses_the_template_map(client, fake_render):
     assert response.status_code == 200, response.text
     assert fake_render.calls[0]["analyze"].name == "src-1.docx"
     assert fake_render.calls[1]["template"] == {"kind": "original", "id": "src-1"}
-    assert tailoring.list_templates()[-1]["kind"] == "original"
+    kinds = {template["kind"] for template in tailoring.list_templates() if template.get("id") == "src-1"}
+    assert kinds == {"original", "personal-pdf"}  # DOCX rempli en place, ou mise en page reproduite

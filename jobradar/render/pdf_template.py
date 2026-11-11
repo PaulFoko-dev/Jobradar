@@ -1,12 +1,14 @@
-"""Analyse prudente du style d'un PDF Canva/Figma pour produire une approximation éditable et ATS."""
+"""Analyse d'un PDF de référence : mise en page complète (``pdf_layout``) et, à défaut, police et palette."""
 from __future__ import annotations
 
+import tempfile
 from collections import Counter
 from pathlib import Path
 
 from pypdf import PdfReader
 from pypdf.generic import ContentStream
 
+from . import pdf_layout
 from .models import PdfTemplateMap, RenderError
 
 
@@ -29,9 +31,28 @@ def _clean_font(value: object) -> str:
     return name.replace("-", " ").strip() or "Arial"
 
 
+def _as_pdf(path: Path) -> Path:
+    """Un modèle DOCX est d'abord converti en PDF (LibreOffice s'il est installé, sinon le convertisseur interne)
+    dans un dossier temporaire, pour en extraire la mise en page comme pour un PDF."""
+    if path.suffix.casefold() != ".docx":
+        return path
+    from docx import Document
+
+    from .renderer import docx_bytes_to_pdf
+
+    directory = Path(tempfile.mkdtemp(prefix="jobradar-modele-"))
+    target = directory / (path.stem + ".pdf")
+    document = Document(str(path))
+    target.write_bytes(docx_bytes_to_pdf(document, path.read_bytes()))
+    return target
+
+
 def analyze_pdf_template(path: Path) -> PdfTemplateMap:
-    """Extrait famille de police et palette ; aucune donnée du PDF n'est envoyée à un service externe."""
+    """Extrait la mise en page (``pdf_layout``), la police et la palette d'un modèle PDF (ou DOCX, converti) ;
+    aucune donnée n'est envoyée à un service externe."""
     try:
+        source = Path(path)
+        path = _as_pdf(source)
         reader = PdfReader(path)
         if not reader.pages:
             raise RenderError("Le modèle PDF ne contient aucune page.")
@@ -51,13 +72,20 @@ def analyze_pdf_template(path: Path) -> PdfTemplateMap:
         dark = [color for color, _ in colors.most_common() if _brightness(color) < 0.72]
         text = next((color for color in dark if _brightness(color) < 0.3), "#1A1A1A")
         accent = next((color for color in dark if color != text), text)
-        issues = ["Reproduction approchée : la géométrie Canva/Figma n'est pas modifiable dans le PDF."]
+        layout = None
+        issues: list[str] = []
+        try:
+            layout = pdf_layout.analyze(Path(path))
+        except Exception:  # mise en page non reconnue : repli sur l'approximation de style
+            layout = None
+        if layout is None:
+            issues.append("Mise en page du PDF non reconnue : reproduction approchée (police et couleurs seulement).")
         if not fonts:
             issues.append("Police non identifiable : remplacement par Arial.")
         if not colors:
             issues.append("Palette non identifiable : couleurs sobres de repli.")
-        return PdfTemplateMap(path, fonts.most_common(1)[0][0] if fonts else "Arial", text,
-                              "#56606A", accent, accent if accent != text else "#B8BEC4", issues)
+        return PdfTemplateMap(source, fonts.most_common(1)[0][0] if fonts else "Arial", text,
+                              "#56606A", accent, accent if accent != text else "#B8BEC4", issues, layout)
     except RenderError:
         raise
     except Exception as exc:

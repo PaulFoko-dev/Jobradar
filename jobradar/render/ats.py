@@ -16,6 +16,7 @@ from pathlib import Path
 from docx import Document
 from pypdf import PdfReader
 
+from . import pdf_layout
 from .common import (
     CV_SECTION_TYPES,
     compact_text,
@@ -92,10 +93,34 @@ def _expected(field_name: str, label: str, *values: object) -> _Expected | None:
     return _Expected(field_name, label, candidates) if candidates else None
 
 
-def _date_values(value: object, *, current: bool) -> tuple[object, ...]:
+_MONTH_NAMES = {
+    "fr": (("janvier", "janv"), ("février", "févr"), ("mars", "mars"), ("avril", "avr"), ("mai", "mai"), ("juin", "juin"),
+           ("juillet", "juil"), ("août", "août"), ("septembre", "sept"), ("octobre", "oct"), ("novembre", "nov"),
+           ("décembre", "déc")),
+    "en": (("january", "jan"), ("february", "feb"), ("march", "mar"), ("april", "apr"), ("may", "may"), ("june", "jun"),
+           ("july", "jul"), ("august", "aug"), ("september", "sep"), ("october", "oct"), ("november", "nov"),
+           ("december", "dec")),
+}
+
+
+def _date_values(value: object, *, current: bool, paired: object = None) -> tuple[object, ...]:
+    """Écritures acceptées d'une date : « 2024-03 », « 03/2024 » et le mois en toutes lettres ou abrégé (un modèle
+    de CV peut écrire « mars 2024 », « Mars 2024 », « sept. 2024 »). Quand début et fin (``paired``) sont de la
+    même année, le mois seul est accepté pour le début (« Mars – Août 2024 »)."""
     if current:
         return _CURRENT
-    return (compact_text(value), format_date(value))
+    values: list[object] = [compact_text(value), format_date(value)]
+    match = re.fullmatch(r"(\d{4})-(\d{2})", compact_text(value))
+    if match:
+        year, month = match.group(1), int(match.group(2))
+        if 1 <= month <= 12:
+            same_year = compact_text(paired)[:4] == year and compact_text(paired) != compact_text(value)
+            for names in _MONTH_NAMES.values():
+                full, short = names[month - 1]
+                values += [f"{full} {year}", f"{short} {year}"]
+                if same_year:
+                    values += [full, short]
+    return tuple(dict.fromkeys(values))
 
 
 def _identity_plan(identity: dict) -> list[_Expected]:
@@ -130,7 +155,7 @@ def _item_plan(section_type: str, key: str, item: dict, language: str) -> _Item 
         expected.append(_expected(f"{prefix}.organization", f"La structure {ref}", *values))
         if compact_text(fields.get("start")) or compact_text(fields.get("end")):
             expected.append(_expected(f"{prefix}.start", f"La date de début {ref}",
-                                      *_date_values(fields.get("start"), current=False)))
+                                      *_date_values(fields.get("start"), current=False, paired=fields.get("end"))))
             expected.append(_expected(f"{prefix}.end", f"La date de fin {ref}",
                                       *_date_values(fields.get("end"), current=not compact_text(fields.get("end")))))
     elif section_type == "education":
@@ -141,7 +166,7 @@ def _item_plan(section_type: str, key: str, item: dict, language: str) -> _Item 
                                   fields.get("school") or fields.get("organization")))
         if compact_text(fields.get("start")) or compact_text(fields.get("end")):
             expected.append(_expected(f"{prefix}.start", f"La date de début {ref}",
-                                      *_date_values(fields.get("start"), current=False)))
+                                      *_date_values(fields.get("start"), current=False, paired=fields.get("end"))))
             expected.append(_expected(f"{prefix}.end", f"La date de fin {ref}",
                                       *_date_values(fields.get("end"), current=not compact_text(fields.get("end")))))
     elif section_type == "certification":
@@ -232,7 +257,7 @@ def _view(name: str, raw: str) -> _View:
         if not normalized:
             continue
         section_type = identify_section(normalized) if len(normalized) <= 45 else None
-        if section_type is not None:
+        if section_type is not None and section_type != "contact":  # « Contact » fait partie de l'en-tête
             headings.append((section_type, position, position + len(normalized)))
             if first_heading_line is None:
                 first_heading_line = len(prose)
@@ -244,7 +269,9 @@ def _view(name: str, raw: str) -> _View:
 
 
 def _in_lines(lines: tuple[str, ...], expected: _Expected) -> bool:
-    return any(f" {candidate} " in f" {line} " for line in lines for candidate in expected.candidates)
+    """Présence sur une ligne, ou à cheval sur deux lignes consécutives (« Paul » / « FOKO » dans une colonne)."""
+    joined = [*lines, *(f"{first} {second}" for first, second in zip(lines, lines[1:], strict=False))]
+    return any(f" {candidate} " in f" {line} " for line in joined for candidate in expected.candidates)
 
 
 def _find(view: _View, expected: _Expected, low: int, high: int) -> tuple[int, int] | None:
@@ -341,9 +368,9 @@ def _evaluate(view: _View, plan: _Plan, language: str) -> tuple[set[str], list[d
         if index not in kept:
             issues.append(_issue("section_order", f"La section « {section_title(section.type, language)} » n'est pas "
                                  f"à sa place dans l'ordre de lecture ({view.name}).", f"sections.{section.type}"))
-    for index, section in enumerate(present):
-        if index not in kept:
-            continue
+    # Chaque rubrique est lue dans son propre bloc, quel que soit l'ordre des rubriques : un modèle à colonnes
+    # place les compétences ou les langues avant les expériences, ce qui n'empêche pas un ATS de les lire.
+    for section in present:
         heading_start, heading_end = first_heading[section.type]
         span_end = next((start for start in boundaries if start > heading_start), len(view.text))
         for expected in section.loose:
@@ -409,20 +436,28 @@ def _pdf_resources(resources: object, images: list[bool], fonts: list[bool], dep
         fonts.append(bool(descriptor) and any(key in descriptor for key in ("/FontFile", "/FontFile2", "/FontFile3")))
 
 
-def _extract_pdf(path: Path) -> tuple[str, str, bool, bool]:
+def _extract_pdf(path: Path) -> tuple[str, str, bool, bool, bool]:
     reader = PdfReader(path)
     plain: list[str] = []
     spatial: list[str] = []
     images: list[bool] = []
     fonts: list[bool] = []
-    for page in reader.pages:
+    columnar = False
+    for index, page in enumerate(reader.pages):
         plain.append(page.extract_text() or "")
+        # Lecture spatiale : colonne par colonne quand la page en a plusieurs (comme un ATS qui reconnaît les
+        # colonnes), sinon disposition fixe de pypdf.
+        by_columns = pdf_layout.column_text(path) if index == 0 else None
+        if by_columns:
+            spatial.append(by_columns)
+            columnar = True
+            continue
         try:
             spatial.append(page.extract_text(extraction_mode="layout") or "")
         except Exception:
             spatial.append("")
         _pdf_resources(page.get("/Resources"), images, fonts)
-    return "\n".join(plain), "\n".join(spatial), bool(images), all(fonts)
+    return "\n".join(plain), "\n".join(spatial), bool(images), all(fonts), columnar
 
 
 def _extract_docx(path: Path) -> tuple[str, bool]:
@@ -485,7 +520,7 @@ def ats_check(
             raise ValueError("composition invalide")
         identity = identity if isinstance(identity, dict) else {}
         language = language_of(composition)
-        plain, spatial, has_image, fonts_embedded = _extract_pdf(Path(pdf_path))
+        plain, spatial, has_image, fonts_embedded, columnar = _extract_pdf(Path(pdf_path))
         extracted_text = plain
         views = [_view("lecture linéaire du PDF", plain), _view("lecture spatiale du PDF", spatial)]
         docx_has_image = False
@@ -513,6 +548,10 @@ def ats_check(
         if plain_headings != spatial_headings:
             issues.append(_issue("layout_columns", "La lecture spatiale ne retrouve pas les mêmes titres de section que "
                                  "la lecture linéaire : mise en page en colonnes ou éléments côte à côte probables.",
+                                 "document.layout"))
+        elif columnar:
+            issues.append(_issue("layout_columns", "Mise en page en colonnes : lue colonne par colonne (en-tête, puis "
+                                 "chaque colonne de haut en bas). Les contenus ont été retrouvés dans cet ordre.",
                                  "document.layout"))
         if not views[0].text:
             issues.append(_issue("no_text", "Aucun texte n'a pu être extrait du PDF : il est peut-être composé "

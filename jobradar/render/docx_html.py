@@ -56,6 +56,44 @@ def _on(element: etree._Element | None) -> bool | None:
     return _val(element) not in {"0", "false", "off", "none"}
 
 
+def _border_css(border: etree._Element | None) -> str | None:
+    """Bordure Word (paragraphe ou cellule) en CSS ; ``None`` pour « nil » ou « none »."""
+    if border is None or _val(border) in {"nil", "none", None}:
+        return None
+    size = border.get(qn("w:sz"), "4")
+    width = max(0.5, (int(size) if size.isdigit() else 4) / 8)
+    color = border.get(qn("w:color"))
+    color = f"#{color}" if color and re.fullmatch(r"[0-9A-Fa-f]{6}", color) else "#000"
+    line = "double" if _val(border) == "double" else (
+        "dashed" if "dash" in (_val(border) or "") else ("dotted" if _val(border) == "dotted" else "solid"))
+    return f"{width:.2f}pt {line} {color}"
+
+
+def _css_width(css: str) -> float:
+    match = re.match(r"([0-9.]+)pt", css)
+    return float(match.group(1)) if match else 0.0
+
+
+def _margins(element: etree._Element | None, margins: dict[str, float]) -> None:
+    """Marges de cellule (tblCellMar, tcMar) en points ; seules les valeurs en dxa sont prises en compte."""
+    if element is None:
+        return
+    for side, names in (("top", ("w:top",)), ("bottom", ("w:bottom",)), ("left", ("w:left", "w:start")),
+                        ("right", ("w:right", "w:end"))):
+        for name in names:
+            node = element.find(qn(name))
+            if node is not None and node.get(qn("w:type"), "dxa") == "dxa":
+                value = _twips_pt(node.get(qn("w:w")))
+                if value is not None:
+                    margins[side] = value
+                break
+
+
+def _border_space(border: etree._Element) -> float:
+    space = border.get(qn("w:space"), "0")
+    return float(space) if space.isdigit() else 0.0
+
+
 @dataclass
 class _RunStyle:
     font: str | None = None
@@ -88,12 +126,18 @@ class _ParaStyle:
     first: float | None = None
     num: tuple[str, int] | None = None
     right_tab: bool | None = None
-    borders: dict[str, str] = field(default_factory=dict)
+    # Côté -> (CSS, distance au texte) ; ``None`` retire une bordure héritée d'un style (« nil »).
+    borders: dict[str, tuple[str, float] | None] = field(default_factory=dict)
     shading: str | None = None
 
     def merge(self, other: _ParaStyle) -> _ParaStyle:
         merged = _ParaStyle(**{key: value for key, value in self.__dict__.items() if key != "borders"})
-        merged.borders = dict(self.borders) | other.borders
+        merged.borders = dict(self.borders)
+        for side, border in other.borders.items():
+            if border is None:
+                merged.borders.pop(side, None)
+            else:
+                merged.borders[side] = border
         for key, value in other.__dict__.items():
             if key != "borders" and value is not None:
                 setattr(merged, key, value)
@@ -217,11 +261,10 @@ class _Resolver:
         if borders is not None:
             for side in ("top", "bottom", "left", "right"):
                 border = borders.find(qn(f"w:{side}"))
-                if border is not None and _val(border) not in {"nil", "none"}:
-                    width = max(0.5, int(border.get(qn("w:sz"), "4")) / 8)
-                    color = border.get(qn("w:color"))
-                    color = f"#{color}" if color and re.fullmatch(r"[0-9A-Fa-f]{6}", color) else "#000"
-                    style.borders[side] = f"{width:.2f}pt solid {color}"
+                if border is not None:
+                    css = _border_css(border)
+                    # Distance texte-bordure (attribut « space », en points), comme dans Word.
+                    style.borders[side] = (css, _border_space(border)) if css else None
         shading = ppr.find(qn("w:shd"))
         fill = shading.get(qn("w:fill")) if shading is not None else None
         if fill and re.fullmatch(r"[0-9A-Fa-f]{6}", fill):
@@ -420,7 +463,15 @@ class _Converter:
         rules.append(f"margin-top:{para.before or 0:.1f}pt;margin-bottom:{para.after or 0:.1f}pt")
         left = para.left or 0
         first = para.first or 0
-        rules.append(f"padding-left:{max(left, 0):.1f}pt;padding-right:{max(para.right or 0, 0):.1f}pt")
+        # Word garde le texte au retrait et dessine la bordure à « space » points de lui, dans la marge.
+        for side, indent in (("left", left), ("right", para.right or 0)):
+            border = para.borders.get(side)
+            if border is not None:
+                css, space = border
+                rules.append(f"border-{side}:{css};padding-{side}:{space:.1f}pt;"
+                             f"margin-{side}:{indent - space - _css_width(css):.1f}pt")
+            else:
+                rules.append(f"padding-{side}:{max(indent, 0):.1f}pt")
         if para.line is not None:
             kind, value = para.line
             rules.append(f"line-height:{value * 1.15:.3f}" if kind == "auto" else f"line-height:{value:.1f}pt")
@@ -428,8 +479,10 @@ class _Converter:
             rules.append("line-height:1.15")
         if base.size:
             rules.append(f"font-size:{base.size:.1f}pt")
-        for side, border in para.borders.items():
-            rules.append(f"border-{side}:{border};padding-{side}:1pt")
+        for side in ("top", "bottom"):
+            border = para.borders.get(side)
+            if border is not None:
+                rules.append(f"border-{side}:{border[0]};padding-{side}:{border[1]:.1f}pt")
         if para.shading:
             rules.append(f"background:{para.shading}")
         content = "".join(pieces)
@@ -462,12 +515,22 @@ class _Converter:
         properties = table.find(qn("w:tblPr"))
         style_id = _val(properties.find(qn("w:tblStyle"))) if properties is not None else None
         borders = properties.find(qn("w:tblBorders")) if properties is not None else None
-        bordered = style_id == "TableGrid" or (
-            borders is not None and any(_val(border) not in {"nil", "none", None} for border in borders))
+        table_borders: dict[str, str | None] = {}
+        for side in ("top", "left", "bottom", "right", "insideH", "insideV"):
+            node = borders.find(qn(f"w:{side}")) if borders is not None else None
+            if node is None and side in {"left", "right", "insideV"} and borders is not None:
+                node = borders.find(qn({"left": "w:start", "right": "w:end", "insideV": "w:insideV"}[side]))
+            table_borders[side] = _border_css(node) if node is not None else (
+                "0.50pt solid #000" if style_id == "TableGrid" else None)
+        cell_margins = {"top": 0.0, "left": 5.4, "bottom": 0.0, "right": 5.4}
+        default_margins = properties.find(qn("w:tblCellMar")) if properties is not None else None
+        _margins(default_margins, cell_margins)
         rows: list[str] = []
-        for row in table.findall(qn("w:tr")):
+        row_elements = table.findall(qn("w:tr"))
+        for row_index, row in enumerate(row_elements):
             cells: list[str] = []
-            for cell in row.findall(qn("w:tc")):
+            cell_elements = row.findall(qn("w:tc"))
+            for cell_index, cell in enumerate(cell_elements):
                 tcpr = cell.find(qn("w:tcPr"))
                 merge = tcpr.find(qn("w:vMerge")) if tcpr is not None else None
                 if merge is not None and _val(merge) != "restart":
@@ -479,12 +542,31 @@ class _Converter:
                 style = f"width:{width:.1f}pt;" if width else ""
                 if fill and re.fullmatch(r"[0-9A-Fa-f]{6}", fill):
                     style += f"background:#{fill};"
+                # Bordures : celles du tableau (extérieures ou intérieures), remplacées par celles de la cellule.
+                own = tcpr.find(qn("w:tcBorders")) if tcpr is not None else None
+                edges = {
+                    "top": "top" if row_index == 0 else "insideH",
+                    "bottom": "bottom" if row_index == len(row_elements) - 1 else "insideH",
+                    "left": "left" if cell_index == 0 else "insideV",
+                    "right": "right" if cell_index == len(cell_elements) - 1 else "insideV",
+                }
+                for side, inherited in edges.items():
+                    node = None
+                    if own is not None:
+                        node = own.find(qn(f"w:{side}"))
+                        if node is None and side in {"left", "right"}:
+                            node = own.find(qn("w:start" if side == "left" else "w:end"))
+                    css = _border_css(node) if node is not None else table_borders[inherited]
+                    style += f"border-{side}:{css or 'none'};"
+                margins = dict(cell_margins)
+                _margins(tcpr.find(qn("w:tcMar")) if tcpr is not None else None, margins)
+                style += "padding:" + " ".join(f"{margins[side]:.1f}pt"
+                                               for side in ("top", "right", "bottom", "left")) + ";"
                 colspan = f" colspan='{int(span)}'" if span and span.isdigit() else ""
-                cells.append(f"<td{colspan} style='{style}'>{self.blocks(cell, part)}</td>")
+                cells.append(f"<td{colspan} style='{style}'><div class='flow'>{self.blocks(cell, part)}</div></td>")
             rows.append(f"<tr>{''.join(cells)}</tr>")
         columns = "".join(f"<col style='width:{width:.1f}pt'>" for width in grid if width)
-        css_class = "grid bordered" if bordered else "grid"
-        return f"<table class='{css_class}'><colgroup>{columns}</colgroup>{''.join(rows)}</table>"
+        return f"<table class='grid'><colgroup>{columns}</colgroup>{''.join(rows)}</table>"
 
     def blocks(self, container: etree._Element, part: object) -> str:
         output: list[str] = []
@@ -525,7 +607,8 @@ class _Converter:
             ".marker-box{display:inline-block}"
             "table.grid{border-collapse:collapse;width:100%;table-layout:fixed}"
             "table.grid td{vertical-align:top;padding:0 5.4pt}"
-            "table.bordered td{border:0.5pt solid #000}"
+            # Espacements avant/après additionnés comme dans Word : pas de fusion des marges en flex.
+            ".flow{display:flex;flex-direction:column}.flow>*{min-width:0}"
             ".textbox{box-sizing:border-box}.page-header{margin-bottom:6pt}.page-footer{margin-top:12pt}"
         )
         return (
@@ -535,7 +618,7 @@ class _Converter:
             f"<meta name='author' content='{escaped(author)}'><title>{escaped(title)}</title>"
             f"<style>{css}</style></head><body>"
             + (f"<div class='page-header'>{header_html}</div>" if header_html else "")
-            + body
+            + f"<div class='flow'>{body}</div>"
             + (f"<div class='page-footer'>{footer_html}</div>" if footer_html else "")
             + "</body></html>"
         )

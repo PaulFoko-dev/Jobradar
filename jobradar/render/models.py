@@ -16,6 +16,11 @@ class RenderResult:
     pdf_path: Path
     docx_path: Path | None
     warnings: list[str]
+    # Faux quand le DOCX est une copie commode dont l'ordre des cellules ne suit pas l'ordre de lecture
+    # (mise en page en colonnes reproduite) : le contrôle ATS porte alors sur le PDF, document envoyé.
+    docx_checked: bool = True
+    # Composition réellement rendue : allégée si la page débordait (dernières puces, dernières compétences).
+    composition: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -68,10 +73,12 @@ class PdfTemplateMap:
     accent: str
     rule: str
     issues: list[str]
+    layout: dict[str, Any] | None = None  # mise en page complète extraite du PDF (``pdf_layout``), si reconnue
 
     def to_json(self) -> dict[str, Any]:
         return {"source_path": str(self.source_path), "font": self.font, "text": self.text,
-                "muted": self.muted, "accent": self.accent, "rule": self.rule, "issues": self.issues}
+                "muted": self.muted, "accent": self.accent, "rule": self.rule, "issues": self.issues,
+                "layout": self.layout}
 
 
 @dataclass(frozen=True)

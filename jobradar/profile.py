@@ -428,6 +428,26 @@ def _docx_text(content: bytes) -> str:
     return "\n".join(lines)
 
 
+def _pdf_links(reader: PdfReader) -> list[str]:
+    """Adresses des annotations de lien (hors e-mail), dans l'ordre des pages, sans doublon."""
+    links: list[str] = []
+    for page in reader.pages:
+        try:
+            annotations = page.get("/Annots") or []
+        except Exception:
+            continue
+        for item in annotations:
+            try:
+                annotation = item.get_object()
+                action = annotation.get("/A")
+                uri = str(action.get_object().get("/URI") or "") if action is not None else ""
+            except Exception:
+                continue
+            if uri and not uri.casefold().startswith("mailto:") and uri not in links and len(links) < 20:
+                links.append(uri)
+    return links
+
+
 def _pdf_text(content: bytes) -> str:
     try:
         reader = PdfReader(io.BytesIO(content))
@@ -436,6 +456,10 @@ def _pdf_text(content: bytes) -> str:
         if len(reader.pages) > MAX_PDF_PAGES:
             raise ProfileError(f"Le PDF dépasse {MAX_PDF_PAGES} pages.")
         text = "\n".join((page.extract_text() or "").strip() for page in reader.pages).strip()
+        links = _pdf_links(reader)
+        if links:
+            # Les adresses des hyperliens (projet, dépôt, portfolio) ne figurent pas dans le texte visible.
+            text += "\nLiens : " + " ; ".join(links)
     except ProfileError:
         raise
     except Exception as exc:

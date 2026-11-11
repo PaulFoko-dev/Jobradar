@@ -1,5 +1,6 @@
 """Rendu de documents et contrôle ATS de JobRadar."""
 
+from . import page_fit, pdf_layout
 from .ats import ats_check
 from .models import AtsReport, PdfTemplateMap, RenderError, RenderResult, TemplateMap
 from .pdf_template import analyze_pdf_template
@@ -16,6 +17,8 @@ __all__ = [
     "analyze_pdf_template",
     "ats_check",
     "list_templates",
+    "page_fit",
+    "pdf_layout",
     "render_cv",
     "render_letter",
 ]
