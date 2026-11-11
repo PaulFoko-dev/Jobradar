@@ -281,7 +281,32 @@ def validate_letter(letter: object, data: dict | None = None, offer_keywords: li
                         ("objet", letter.get("subject", "")), ("formule d'appel", letter.get("greeting", "")),
                         ("formule de politesse", letter.get("closing", ""))] + [("paragraphe", p) for p in paragraphs]:
         _check_claims(text, ctx, f"lettre, {where}", allowed_numbers=allowed)
-    return deepcopy(letter)
+    validated = deepcopy(letter)
+    validated["closing"] = _without_signature(validated.get("closing"), (data.get("identity") or {}).get("full_name"))
+    return validated
+
+
+def _name_key(text: object) -> str:
+    return " ".join(sorted(re.sub(r"[^\w]+", " ", str(text or "").casefold()).split()))
+
+
+def _without_signature(closing: object, full_name: object) -> str:
+    """Formule de politesse sans la signature que l'IA y ajoute parfois (« Cordialement,\nPaul FOKO ») : le modèle
+    signe déjà sous la formule avec le nom du profil, le nom apparaîtrait deux fois."""
+    text = str(closing or "")
+    name = _name_key(full_name)
+    if not name:
+        return text
+    lines = text.rstrip().split("\n")
+    while lines and _name_key(lines[-1]) in {name, ""}:
+        lines.pop()
+    if lines:
+        # Même signature collée à la fin de la dernière ligne : « … Cordialement, Paul FOKO ».
+        words = lines[-1].rstrip().split()
+        size = len(str(full_name).split())
+        if len(words) > size and _name_key(" ".join(words[-size:])) == name:
+            lines[-1] = " ".join(words[:-size])
+    return "\n".join(lines).rstrip()
 
 
 def _forbidden_terms(ctx: _Context) -> list[str]:

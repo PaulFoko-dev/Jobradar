@@ -677,3 +677,16 @@ def test_ai_schemas_are_compatible_with_codex_strict_mode(schema):
 ])
 def test_titre_du_cv_deduit_de_l_intitule_de_l_offre(title: str, expected: str) -> None:
     assert tailoring.headline_from_offer(title) == expected
+
+
+def test_letter_closing_does_not_repeat_the_signature(saved_profile):
+    """Le modèle signe sous la formule de politesse : la signature écrite par l'IA dans la formule est retirée."""
+    name = saved_profile["identity"]["full_name"]
+    for closing in (f"Je vous remercie de votre attention.\n\nCordialement,\n{name}",
+                    f"Je vous remercie de votre attention. Cordialement, {name}"):
+        letter = tailoring.validate_letter(valid_letter() | {"closing": closing}, saved_profile,
+                                           OFFER["analysis"]["cv_keywords"], OFFER)
+        assert name not in letter["closing"] and letter["closing"].endswith("Cordialement,")
+    kept = tailoring.validate_letter(valid_letter() | {"closing": "Bien à vous"}, saved_profile,
+                                     OFFER["analysis"]["cv_keywords"], OFFER)
+    assert kept["closing"] == "Bien à vous"
