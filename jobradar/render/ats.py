@@ -129,6 +129,7 @@ def _identity_plan(identity: dict) -> list[_Expected]:
         _expected("identity.email", "L'adresse e-mail", identity.get("email")),
         _expected("identity.phone", "Le téléphone", identity.get("phone")),
         _expected("identity.city", "La ville", identity.get("city")),
+        _expected("identity.mobility", "La mention de mobilité", identity.get("mobility")),
     ]
     links = identity.get("links")
     for index, link in enumerate(links if isinstance(links, list) else []):
@@ -199,7 +200,8 @@ def _is_essential(field_name: str) -> bool:
 
 def _plan(document: dict, identity: dict) -> _Plan:
     language = language_of(document)
-    plan = _Plan(_identity_plan(identity), [], [])
+    mobility = compact_text(document.get("mobility")) if document.get("kind") == "cv" else ""
+    plan = _Plan(_identity_plan(identity | {"mobility": mobility} if mobility else identity), [], [])
     if document.get("kind") == "lettre":
         subject = _expected("letter.subject", "L'objet", document.get("subject"))
         greeting = _expected("letter.greeting", "La formule d'appel", document.get("greeting"))

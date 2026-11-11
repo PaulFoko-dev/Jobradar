@@ -85,3 +85,6 @@
 .doc-why tr.dropped td { color: var(--muted); }
 .doc-why tr.kept td:last-child { color: var(--good); font-weight: 600; }
 @media (max-width: 760px) { .doc-why table, .doc-why tbody, .doc-why tr, .doc-why td { display: block; } .doc-why thead { display: none; } }
+
+.doc-mobility { display: flex; gap: 0.5rem; align-items: flex-start; margin: 0.25rem 0 0.75rem; padding: 0.6rem 0.8rem; border: 1px solid var(--border, #d8dee9); border-radius: 8px; background: var(--surface-2, rgba(8, 197, 220, 0.08)); font-size: 0.92rem; }
+.doc-mobility input { margin-top: 0.2rem; }

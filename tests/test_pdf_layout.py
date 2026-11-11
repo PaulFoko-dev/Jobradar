@@ -19,6 +19,7 @@ from jobradar.render import analyze_pdf_template, ats_check, page_fit, pdf_layou
 from jobradar.render.chromium import print_variants
 from jobradar.render.common import detect_date_style, format_period_styled
 from jobradar.render.layout_html import column_boxes, cv_layout_html
+from jobradar.tailoring import mobility_line
 
 FIXTURES = Path(__file__).parent / "fixtures" / "render" / "compositions"
 
@@ -350,6 +351,22 @@ def test_date_styles_are_detected_and_applied() -> None:
     assert format_period_styled("2025", "2026", "fr", titled) == "2025–2026"
     assert format_period_styled("2021-09", "2024-07", "en", titled) == "Sep. 2021 – Jul. 2024"
     assert format_period_styled("2024-03", "2024-08", "fr", None) == "03/2024 – 08/2024"
+
+
+def test_mobility_mention_is_rendered_in_the_header_and_expected_by_ats(tmp_path: Path) -> None:
+    assert mobility_line({"location": "Nantes (44)", "analysis": {"city": "Nantes"}}, "fr") == "Mobilité : Nantes"
+    assert mobility_line({"location": "Nantes"}, "en") == "Willing to relocate: Nantes"
+    assert mobility_line({}, "fr") == ""
+    reference = reference_pdf(tmp_path, "laterale_droite")
+    mapping = analyze_pdf_template(reference)
+    content = composition() | {"mobility": "Mobilité : Nantes"}
+    result = render_cv(content, IDENTITY, template={"kind": "personal-pdf", "id": "src-1"}, template_map=mapping,
+                       out_dir=tmp_path / "out", base_name="Camille_MARTIN_CV_Mobilite")
+    text = text_of(result.pdf_path.read_bytes())
+    assert "Mobilité : Nantes" in text
+    report = ats_check(result.pdf_path, composition=content, identity=IDENTITY, offer_keywords=[], owned_keywords=[])
+    assert not any(issue["field"] == "identity.mobility" for issue in report.issues)
+    assert report.readability >= 95
 
 
 def test_repeated_bullets_are_rendered_once() -> None:

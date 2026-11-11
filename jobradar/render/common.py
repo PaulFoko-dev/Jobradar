@@ -448,6 +448,9 @@ def identity_lines(identity: dict, language: str) -> tuple[str, list[str], list[
     phone = compact_text(identity.get("phone"))
     if phone:
         contacts.append(f"{'Phone' if language == 'en' else 'Tél.'} {phone}")
+    mobility = compact_text(identity.get("mobility"))  # « Mobilité : Nantes » (offre hors zone)
+    if mobility:
+        contacts.append(mobility)
     links: list[str] = []
     for link in identity.get("links") if isinstance(identity.get("links"), list) else []:
         if not isinstance(link, dict) or not compact_text(link.get("url")):

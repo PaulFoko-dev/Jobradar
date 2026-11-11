@@ -631,12 +631,16 @@ def _enrich(c, rows, at: datetime | None = None) -> list[dict]:
     counts = dict(c.execute(
         "SELECT application_id, COUNT(*) FROM interviews WHERE status='scheduled' GROUP BY application_id"
     ).fetchall())
+    zones = dict(c.execute("SELECT id, in_zone FROM offers WHERE in_zone IS NOT NULL").fetchall())
     out = []
     for r in rows:
         a = _app_row(r)
         a["logo"] = a["logo"] or logos.get((a["company"] or "").strip().lower())
         a["follow_up"] = follow_up_view(a, at, st)
         a["interviews_count"] = counts.get(a["id"], 0)
+        # Offre hors zone : la page « Documents » propose alors une mention de mobilité dans le CV.
+        in_zone = zones.get(a.get("offer_id"))
+        a["in_zone"] = None if in_zone is None else bool(in_zone)
         out.append(a)
     return out
 

@@ -35,7 +35,7 @@ from .common import (
     section_views,
 )
 
-_ICON_TEXT = {"email": "✉", "phone": "✆", "city": "⌂", "link": "🔗", "other": "•"}
+_ICON_TEXT = {"email": "✉", "phone": "✆", "city": "⌂", "mobility": "⌂", "link": "🔗", "other": "•"}
 
 
 def _rgb(color: str | None) -> RGBColor:
@@ -270,7 +270,8 @@ class _Writer:
         city = compact_text(self.identity.get("city"))
         postal = compact_text(self.identity.get("postal_code"))
         values = {"email": compact_text(self.identity.get("email")), "phone": compact_text(self.identity.get("phone")),
-                  "city": f"{city} ({postal})" if city and postal else city, "link": links[0] if links else ""}
+                  "city": f"{city} ({postal})" if city and postal else city, "link": links[0] if links else "",
+                  "mobility": compact_text(self.identity.get("mobility"))}
         lines: list[tuple[str, str]] = []
         used: set[str] = set()
         for item in spec.get("lines") or []:
@@ -280,7 +281,7 @@ class _Writer:
                 used.add(kind)
             elif kind == "other" and with_heading and item.get("text"):
                 lines.append(("other", item["text"]))
-        for kind in ("email", "phone", "city", "link"):
+        for kind in ("email", "phone", "city", "mobility", "link"):
             if kind not in used and values[kind]:
                 lines.append((kind, values[kind]))
         if with_heading and spec.get("section") is not None:

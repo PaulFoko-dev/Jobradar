@@ -206,6 +206,8 @@ def render_cv(
     safe_base_name(base_name)
     kind, template_id = _template_kind(template, template_map)
     language = language_of(composition)
+    if compact_text(composition.get("mobility")):
+        identity = identity | {"mobility": compact_text(composition.get("mobility"))}
     name, _ = identity_parts(identity, language)
     title = document_title(composition, name)
     warnings: list[str] = []

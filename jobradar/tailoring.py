@@ -959,9 +959,21 @@ def _preparation_inputs(application_id: int, kinds: object, base_cv: str | None,
 
 def check_preparation(application_id: int, *, kinds: list[str], base_cv: str | None = None,
                       base_letter: str | None = None, language: str | None = None,
-                      template: dict | None = None) -> None:
+                      template: dict | None = None, mobility: bool = False) -> None:
     """Refuse tout de suite une préparation vouée à l'échec, avant de la confier à la file."""
     _preparation_inputs(application_id, kinds, base_cv, language, template)
+
+
+def mobility_line(offer: dict, language: str) -> str:
+    """Mention de mobilité vers le lieu du poste, pour une offre hors zone à laquelle on candidate quand même.
+    Formulée comme une coordonnée (« Mobilité : Nantes »), là où les ATS lisent la localisation."""
+    location = " ".join(str(offer.get("location") or "").split())
+    analysis = offer.get("analysis") if isinstance(offer.get("analysis"), dict) else {}
+    city = " ".join(str(analysis.get("city") or "").split())
+    place = city or location
+    if not place:
+        return ""
+    return f"Willing to relocate: {place}" if language == "en" else f"Mobilité : {place}"
 
 
 def load_session(session_id: str, application_id: int) -> dict:
@@ -971,7 +983,7 @@ def load_session(session_id: str, application_id: int) -> dict:
 
 def prepare(application_id: int, *, kinds: list[str], base_cv: str | None = None,
             base_letter: str | None = None, language: str | None = None,
-            template: dict | None = None) -> dict:
+            template: dict | None = None, mobility: bool = False) -> dict:
     """Composition de CV et/ou lettre proposée par l'assistant, validée, et questions du dialogue."""
     kinds, data, offer, cv_base = _preparation_inputs(application_id, kinds, base_cv, language, template)
     notes: list[str] = []
@@ -1003,6 +1015,11 @@ def prepare(application_id: int, *, kinds: list[str], base_cv: str | None = None
             raise CompositionError("L'assistant n'a pas renvoyé de composition de CV.")
         composition = _assemble_cv(result["composition"], ctx, language=cv_language, base_id=cv_base["id"],
                                    template=cv_template)
+        if mobility:
+            mention = mobility_line(offer, cv_language)
+            if mention:
+                composition["mobility"] = mention
+                notes.append("Offre hors zone : la mention « " + mention + " » est ajoutée dans l'en-tête du CV.")
         for decision in _decisions(data, family).values():
             _apply_decision(composition, ctx, decision)
         notes += _repair_cv(composition, ctx)
@@ -1574,7 +1591,7 @@ def _render_one(render: Any, kind: str, content: dict, data: dict, application: 
     final = getattr(result, "composition", None)  # composition allégée pour tenir sur la page, le cas échéant
     if isinstance(final, dict):
         content.clear()
-        content.update(final)
+        content.update({key: value for key, value in final.items() if key != "target"})
     ats = _report_json(render.ats_check(Path(result.pdf_path), composition=content, identity=data["identity"],
                                         offer_keywords=keywords, owned_keywords=owned,
                                         docx_path=Path(result.docx_path)

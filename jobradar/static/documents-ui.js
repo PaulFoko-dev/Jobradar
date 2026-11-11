@@ -65,7 +65,9 @@
         <div class="doc-grid"><label>CV de base<select name="base_cv"><option value="">Choix automatique</option>${sourceOptions(sources, "cv")}</select></label>
           <label>Lettre de base<select name="base_letter"><option value="">Choix automatique</option>${sourceOptions(sources, "lettre")}</select></label></div>
         <div class="doc-grid"><label>Langue<select name="language"><option value="">Langue du document de base</option><option value="fr">Français</option><option value="en">Anglais</option></select></label>
-          <label>Modèle<select name="template"><option value="">Modèle original si compatible, sinon Sobre ATS</option>${templateOptions()}</select></label></div>
+          <label>Modèle<select name="template"><option value="">Mise en page du document de base, sinon Sobre ATS</option>${templateOptions()}</select></label></div>
+        ${state.application?.in_zone === false ? `<label class="doc-mobility"><input type="checkbox" name="mobility" checked>
+          Offre hors de ma zone : candidater quand même, en indiquant ma mobilité vers « ${esc(state.application.location || "le lieu du poste")} » dans l'en-tête du CV (lisible par les ATS)</label>` : ""}
         <button class="btn primary" type="submit">Analyser et préparer</button>
       </form></section>`;
   }
@@ -81,6 +83,7 @@
       base_letter: form.elements.base_letter.value || null,
       language: form.elements.language.value || null,
       template: id ? { kind, id } : null,
+      mobility: Boolean(form.elements.mobility?.checked),
     };
   }
 

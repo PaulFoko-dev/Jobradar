@@ -357,7 +357,8 @@ class _Renderer:
         city = compact_text(self.identity.get("city"))
         postal = compact_text(self.identity.get("postal_code"))
         values = {"email": compact_text(self.identity.get("email")), "phone": compact_text(self.identity.get("phone")),
-                  "city": f"{city} ({postal})" if city and postal else city, "link": links[0] if links else ""}
+                  "city": f"{city} ({postal})" if city and postal else city, "link": links[0] if links else "",
+                  "mobility": compact_text(self.identity.get("mobility"))}
         lines: list[tuple[str, str, str | None]] = []
         used: set[str] = set()
         for item in spec.get("lines") or []:
@@ -367,7 +368,7 @@ class _Renderer:
                 used.add(kind)
             elif kind == "other" and with_heading:
                 lines.append(("other", item.get("text") or "", item.get("icon")))  # ligne sans équivalent : conservée
-        for kind in ("email", "phone", "city", "link"):
+        for kind in ("email", "phone", "city", "mobility", "link"):
             if kind not in used and values[kind]:
                 lines.append((kind, values[kind], None))
         lines = [line for line in lines if line[1]]
@@ -387,7 +388,7 @@ class _Renderer:
                               f"font-size:{float(icon['size']) * self.scale:.1f}pt'>{escaped(glyph)}</span>")
                 else:
                     marker = (f"<span class='cicon' style='width:{float(icon['gap']) * self.scale:.1f}pt'>"
-                              f"{_icon(_ICON_CODES.get(code, kind), icon['color'], float(icon['size']) * self.scale)}</span>")
+                              f"{_icon(_ICON_CODES.get(code, 'city' if kind == 'mobility' else kind), icon['color'], float(icon['size']) * self.scale)}</span>")
             margin = f"margin-top:{max(0.0, pitch - self.size(style) * 1.25):.1f}pt" if position else ""
             rows.append(f"<p class='contact' style=\"{self.css(style, line_height=1.25)};{margin}\">{marker}{escaped(text)}</p>")
         inner = "".join(rows)

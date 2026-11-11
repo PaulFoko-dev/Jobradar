@@ -898,6 +898,8 @@ class DocumentsPrepareIn(BaseModel):
     base_letter: str | None = None
     language: Literal["fr", "en"] | None = None
     template: dict | None = None
+    # Offre hors zone : mention de mobilité vers le lieu du poste dans l'en-tête du CV (lisible par les ATS).
+    mobility: bool = False
 
 
 class DocumentsRenderIn(BaseModel):
