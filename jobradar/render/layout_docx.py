@@ -34,6 +34,7 @@ from .common import (
     section_title,
     section_views,
 )
+from .layout_html import contact_lines, duplicated
 
 _ICON_TEXT = {"email": "✉", "phone": "✆", "city": "⌂", "mobility": "⌂", "link": "🔗", "other": "•"}
 
@@ -266,24 +267,8 @@ class _Writer:
         spec = self.layout.get("contacts")
         if not spec:
             return
-        _, _, links = identity_lines(self.identity, self.language)
-        city = compact_text(self.identity.get("city"))
-        postal = compact_text(self.identity.get("postal_code"))
-        values = {"email": compact_text(self.identity.get("email")), "phone": compact_text(self.identity.get("phone")),
-                  "city": f"{city} ({postal})" if city and postal else city, "link": links[0] if links else "",
-                  "mobility": compact_text(self.identity.get("mobility"))}
-        lines: list[tuple[str, str]] = []
-        used: set[str] = set()
-        for item in spec.get("lines") or []:
-            kind = item.get("kind")
-            if kind in values and kind not in used and values[kind]:
-                lines.append((kind, values[kind]))
-                used.add(kind)
-            elif kind == "other" and with_heading and item.get("text"):
-                lines.append(("other", item["text"]))
-        for kind in ("email", "phone", "city", "mobility", "link"):
-            if kind not in used and values[kind]:
-                lines.append((kind, values[kind]))
+        lines = [(kind, text) for kind, text, _ in
+                 contact_lines(spec, self.identity, self.language, keep_other=with_heading)]
         if with_heading and spec.get("section") is not None:
             section = self.layout["sections"][spec["section"]]
             self.heading(cell, section, section["title"])
@@ -382,7 +367,7 @@ class _Writer:
                         title = title.upper() if entry["title"].isupper() else title
                     self.heading(cell, entry, title)
                     self.section_body(cell, view, entry)
-                elif entry.get("static"):
+                elif entry.get("static") and not duplicated(entry, views):
                     self.heading(cell, entry, entry["title"])
                     self.static(cell, entry)
             if index == main_index:

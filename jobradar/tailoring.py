@@ -1519,12 +1519,20 @@ def _render_module():
     return importlib.import_module("jobradar.render")
 
 
-def _template_map(render: Any, template: dict):
-    if template.get("kind") == "original":
-        return render.analyze_docx_template(profile.source_path(str(template.get("id"))))
-    if template.get("kind") == "personal-pdf":
-        return render.analyze_pdf_template(profile.source_path(str(template.get("id"))))
+def _template_source(template: dict) -> Path | None:
+    """Document de base qui sert de modèle (DOCX rempli en place ou mise en page reproduite), s'il y en a un."""
+    if template.get("kind") in {"original", "personal-pdf"}:
+        return profile.source_path(str(template.get("id")))
     return None
+
+
+def _template_map(render: Any, template: dict, source: Path | None):
+    """Cartographie du modèle, lue sur ``source`` : une copie en clair quand le coffre chiffre les documents."""
+    if source is None:
+        return None
+    if template.get("kind") == "original":
+        return render.analyze_docx_template(source)
+    return render.analyze_pdf_template(source)
 
 
 def _report_json(report: Any) -> dict:
@@ -1578,10 +1586,15 @@ def _render_one(render: Any, kind: str, content: dict, data: dict, application: 
     renderer = render.render_cv if kind == "cv" else render.render_letter
     error = getattr(render, "RenderError", None)
     rendered = dict(content) | ({"target": _target(application)} if kind == "cv" else {})
+    source = _template_source(content["template"])
     try:
-        result = renderer(rendered, data["identity"], template=content["template"],
-                          template_map=_template_map(render, content["template"]), out_dir=out_dir,
-                          base_name=_base_name(application, data["identity"], kind))
+        # Le coffre chiffre les documents de base sur le disque : le modèle est lu sur une copie déchiffrée,
+        # dans un dossier privé supprimé dès la fin du rendu (le DOCX d'origine y est rouvert pendant le rendu).
+        with private_io.plain_copies({"source": str(source)} if source is not None else {}) as copies:
+            plain = Path(copies["source"]) if source is not None else None
+            result = renderer(rendered, data["identity"], template=content["template"],
+                              template_map=_template_map(render, content["template"], plain), out_dir=out_dir,
+                              base_name=_base_name(application, data["identity"], kind))
     except Exception as exc:
         if error is not None and isinstance(exc, error):
             raise RenderFailure(str(exc)) from exc

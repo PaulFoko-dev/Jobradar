@@ -440,9 +440,12 @@ def _contact_kind(text: str, icon: str | None) -> str:
             return kind
     if icon:
         code = ord(icon.strip()[0]) if icon.strip() else 0
-        if code in {0xF041, 0xF3C5, 0xF015, 0xF124, 0x1F4CD, 0x2302, 0x1F3E0, 0x1F4CC}:
+        if code in {0xF041, 0xF3C5, 0xF015, 0xF124, 0x1F4CD, 0x2302, 0x1F3E0, 0x1F4CC} \
+                and not _MOBILITY_RE.search(text):
             return "city"
-    if len(text.split()) <= 6 and (_POSTAL_RE.search(text) or _MOBILITY_RE.search(text)):
+    if _MOBILITY_RE.search(text) and len(text.split()) <= 10:
+        return "mobility"  # « Mobilité : Nantes et France » : déclaration du candidat, conservée telle quelle
+    if len(text.split()) <= 6 and _POSTAL_RE.search(text):
         return "city"
     return "other"
 

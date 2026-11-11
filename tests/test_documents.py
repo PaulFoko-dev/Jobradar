@@ -1,6 +1,8 @@
 """API, stockage et archive des documents de candidature."""
 import base64
 import json
+import os
+from pathlib import Path
 
 from jobradar import ai, archive, db, preparation, profile, tailoring
 
@@ -477,6 +479,39 @@ def test_source_route_size_limit_and_conflict_resolution(client, monkeypatch):
     assert client.delete("/api/profile/sources/src-1").status_code == 200
     assert client.delete("/api/profile/sources/src-2").status_code == 400
     assert client.delete("/api/profile/sources/src-9").status_code == 404
+
+
+def test_sealed_template_source_is_read_from_a_private_plain_copy(client, fake_render, monkeypatch):
+    from jobradar import private_io, vault
+
+    monkeypatch.setenv(vault.ENV_KEY, base64.urlsafe_b64encode(os.urandom(32)).decode())
+    vault.lock()
+    vault.init()
+    try:
+        seed_profile()
+        data = profile.load_profile()
+        data["sources"] = [{"id": "src-1", "kind": "cv", "name": "CV", "tags": [], "filename": "cv.pdf",
+                            "format": "pdf", "language": "fr"}]
+        profile.save_profile(data)
+        original = b"%PDF-1.4 modele de CV"
+        profile.atomic_write(profile.sources_dir() / "src-1.pdf", original)
+        assert private_io.is_sealed(profile.sources_dir() / "src-1.pdf")
+        seen = {}
+
+        def analyze_pdf_template(path):
+            seen["path"], seen["bytes"] = Path(path), Path(path).read_bytes()
+            return object()
+
+        fake_render.analyze_pdf_template = analyze_pdf_template
+        application = create_archived_application(client)
+
+        response = render(client, application, template={"kind": "personal-pdf", "id": "src-1"})
+
+        assert response.status_code == 200, response.text
+        assert seen["bytes"] == original, "le moteur de rendu reçoit le document en clair, pas le fichier chiffré"
+        assert seen["path"].name == "src-1.pdf" and not seen["path"].exists(), "copie supprimée après le rendu"
+    finally:
+        vault.lock()
 
 
 def test_original_docx_template_uses_the_template_map(client, fake_render):

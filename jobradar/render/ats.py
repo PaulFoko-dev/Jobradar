@@ -128,7 +128,7 @@ def _identity_plan(identity: dict) -> list[_Expected]:
         _expected("identity.full_name", "Le nom", identity.get("full_name")),
         _expected("identity.email", "L'adresse e-mail", identity.get("email")),
         _expected("identity.phone", "Le téléphone", identity.get("phone")),
-        _expected("identity.city", "La ville", identity.get("city")),
+        _expected("identity.city", "La ville", identity.get("city"), identity.get("residence_city")),
         _expected("identity.mobility", "La mention de mobilité", identity.get("mobility")),
     ]
     links = identity.get("links")
@@ -259,7 +259,9 @@ def _view(name: str, raw: str) -> _View:
         if not normalized:
             continue
         section_type = identify_section(normalized) if len(normalized) <= 45 else None
-        if section_type is not None and section_type != "contact":  # « Contact » fait partie de l'en-tête
+        # Seules les rubriques d'un CV délimitent les sections : « Contact » appartient à l'en-tête, « Qualités »
+        # ou « Centres d'intérêt » peuvent aussi être un groupe de compétences et ne coupent pas la rubrique.
+        if section_type is not None and section_type in (*CV_SECTION_TYPES, "summary"):
             headings.append((section_type, position, position + len(normalized)))
             if first_heading_line is None:
                 first_heading_line = len(prose)

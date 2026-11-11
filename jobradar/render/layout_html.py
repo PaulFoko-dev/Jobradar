@@ -23,6 +23,7 @@ from .common import (
     format_period_styled,
     identity_lines,
     language_of,
+    normalize,
     section_title,
     section_views,
 )
@@ -39,6 +40,46 @@ _ICONS = {
     "other": "M12 3l9 8h-3v9h-5v-6H11v6H6v-9H3z",
 }
 _LEAD_RE = re.compile(r"^([^:]{3,60}?\s?:)\s+(.+)$")
+
+def duplicated(section: dict, views: dict[str, SectionView]) -> bool:
+    """Rubrique conservée du modèle (« Qualités professionnelles ») déjà présente comme groupe de compétences de la
+    composition : on ne l'affiche pas deux fois, la version adaptée à l'offre l'emporte."""
+    skills = views.get("skills")
+    title = normalize(section.get("title"))
+    return bool(skills and title and any(normalize(label) == title for label, _ in skills.groups))
+
+
+def contact_lines(spec: dict, identity: dict, language: str, *, keep_other: bool) -> list[tuple[str, str, str | None]]:
+    """Lignes de coordonnées dans l'ordre du modèle : (type, texte, icône du modèle).
+
+    E-mail, téléphone, lieu et lien viennent de l'identité ; le lieu est celui de résidence avec son code postal
+    (« Meaux (77100) »). La mobilité vient de l'offre si une mention est demandée, sinon la ligne du modèle (déclaration
+    du candidat) est conservée. Les lignes sans équivalent (école…) sont conservées dans une rubrique « Contact »."""
+    _, _, links = identity_lines(identity, language)
+    city = compact_text(identity.get("residence_city")) or compact_text(identity.get("city"))
+    postal = compact_text(identity.get("postal_code"))
+    values = {"email": compact_text(identity.get("email")), "phone": compact_text(identity.get("phone")),
+              "city": f"{city} ({postal})" if city and postal else city, "link": links[0] if links else "",
+              "mobility": compact_text(identity.get("mobility"))}
+    lines: list[tuple[str, str, str | None]] = []
+    used: set[str] = set()
+    for item in spec.get("lines") or []:
+        kind = item.get("kind")
+        if kind in used:
+            continue
+        if kind == "mobility" and not values["mobility"]:
+            lines.append(("mobility", compact_text(item.get("text")), item.get("icon")))
+            used.add(kind)
+        elif kind in values and values[kind]:
+            lines.append((kind, values[kind], item.get("icon")))
+            used.add(kind)
+        elif kind == "other" and keep_other:
+            lines.append(("other", compact_text(item.get("text")), item.get("icon")))
+    for kind in ("email", "phone", "city", "mobility", "link"):
+        if kind not in used and values[kind]:
+            lines.append((kind, values[kind], None))
+    return [line for line in lines if line[1]]
+
 _ICON_CODES = {0xF0E0: "email", 0x2709: "email", 0x1F4E7: "email", 0xF098: "phone", 0xF095: "phone", 0x2706: "phone",
                0x260E: "phone", 0x1F4DE: "phone", 0xF041: "city", 0xF3C5: "city", 0x1F4CD: "city", 0xF015: "city",
                0x2302: "city", 0x1F3E0: "city", 0xF0C1: "link", 0xF08C: "link", 0x1F517: "link"}
@@ -353,25 +394,7 @@ class _Renderer:
         spec = self.layout.get("contacts")
         if not spec:
             return ""
-        _, _, links = identity_lines(self.identity, self.language)
-        city = compact_text(self.identity.get("city"))
-        postal = compact_text(self.identity.get("postal_code"))
-        values = {"email": compact_text(self.identity.get("email")), "phone": compact_text(self.identity.get("phone")),
-                  "city": f"{city} ({postal})" if city and postal else city, "link": links[0] if links else "",
-                  "mobility": compact_text(self.identity.get("mobility"))}
-        lines: list[tuple[str, str, str | None]] = []
-        used: set[str] = set()
-        for item in spec.get("lines") or []:
-            kind = item.get("kind")
-            if kind in values and kind not in used and values[kind]:
-                lines.append((kind, values[kind], item.get("icon")))
-                used.add(kind)
-            elif kind == "other" and with_heading:
-                lines.append(("other", item.get("text") or "", item.get("icon")))  # ligne sans équivalent : conservée
-        for kind in ("email", "phone", "city", "mobility", "link"):
-            if kind not in used and values[kind]:
-                lines.append((kind, values[kind], None))
-        lines = [line for line in lines if line[1]]
+        lines = contact_lines(spec, self.identity, self.language, keep_other=with_heading)
         if not lines:
             return ""
         style = spec.get("style") or self.body
@@ -509,7 +532,7 @@ class _Renderer:
                         title = title.upper() if section["title"].isupper() else title
                     rendered[id(column)].append(self.heading(section, title, column)
                                                 + self.section_body(view, section, column))
-                elif section.get("static"):
+                elif section.get("static") and not duplicated(section, views):
                     rendered[id(column)].append(self.heading(section, section["title"], column)
                                                 + self.indented(self.static(section), section))
         for kind, view in views.items():
