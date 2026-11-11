@@ -249,6 +249,37 @@ def test_capture_pleine_page_et_fenetres_surgissantes_fermees(
 
 
 @requires_browser
+def test_voir_plus_deplie_toute_la_description_sans_quitter_l_offre(
+    fixture_server: tuple[str, list[str]], tmp_path: Path, offer: dict
+) -> None:
+    base_url, requests = fixture_server
+    requests.clear()
+
+    result = _capture(f"{base_url}/voir_plus.html", tmp_path, offer)
+
+    assert result.level == "page"
+    text = " ".join(capture._pdf_text(result.pdf_path.read_bytes()).split())
+    # Bouton au nom accessible différent du texte, lien « # », élément cliquable sans rôle, limite de hauteur CSS,
+    # contenu chargé au défilement : tout est déplié.
+    for marker in ("Texte A", "Texte B", "Texte C", "Texte D", "Texte E"):
+        assert marker in text, marker
+    # Les liens vers d'autres pages, « Voir plus d'offres », l'envoi de formulaire et « Voir moins » sont ignorés.
+    assert not any(path.startswith(("/autre.html", "/nominal.html", "/recherche.html")) for path in requests)
+
+
+@pytest.mark.parametrize(("label", "expected"), [
+    ("Voir plus", True), ("Voir plus ⌄", True), ("Lire la suite →", True), ("+ Afficher plus", True),
+    ("Afficher la description complète", True), ("Voir plus de détails", True), ("Show more", True),
+    ("Click to see more description", True), ("Cliquez pour voir plus de description", True), ("See more", True),
+    ("Voir moins", False), ("Voir plus d'offres", False), ("Show less", False), ("Voir les offres similaires", False),
+    ("Postuler", False), ("En savoir plus sur les cookies", False),
+])
+def test_libelles_de_depliage(label: str, expected: bool) -> None:
+    matched = bool(capture._EXPAND_NAMES.match(label)) and not capture._EXPAND_EXCLUDED.search(label)
+    assert matched is expected
+
+
+@requires_browser
 def test_dsf_2_effectif_sur_la_capture_nominale(
     fixture_server: tuple[str, list[str]], tmp_path: Path, offer: dict
 ) -> None:

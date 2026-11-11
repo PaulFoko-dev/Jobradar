@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="fr">
+<head><meta charset="utf-8"><title>Offre tronquée</title>
+<style>
+  .hidden { display: none; }
+  .clamp { max-width: 420px; max-height: 3.2em; overflow: hidden; line-height: 1.6em; }
+  .lien { cursor: pointer; color: #06c; }
+  #bas { margin-top: 2400px; }
+</style></head>
+<body>
+<form action="/recherche.html">
+  <main>
+    <h1>Stage analyste SOC</h1>
+    <section>
+      <p>Début de la description visible sans action.</p>
+      <p id="a" class="hidden">Texte A : missions détaillées révélées par le bouton Voir plus.</p>
+      <button type="button" aria-label="Cliquez pour voir plus de description"
+              onclick="document.getElementById('a').classList.remove('hidden'); this.textContent='Voir moins'">
+        Voir plus <span aria-hidden="true">⌄</span></button>
+    </section>
+    <section>
+      <p id="b" class="hidden">Texte B : profil recherché révélé par le lien Lire la suite.</p>
+      <a href="#" onclick="document.getElementById('b').classList.remove('hidden'); this.remove(); return false">Lire la suite →</a>
+    </section>
+    <section>
+      <p id="c" class="hidden">Texte C : avantages révélés par un élément cliquable sans rôle.</p>
+      <div class="lien" onclick="document.getElementById('c').classList.remove('hidden'); this.remove()">Afficher la description complète</div>
+    </section>
+    <section>
+      <p class="clamp">Le bloc suivant est limité en hauteur par la feuille de style, sans aucun bouton. Il décrit
+        l'équipe, les outils, les horaires, le télétravail et le processus de recrutement, sur plusieurs lignes, si
+        bien que la fin du texte reste cachée tant que la limite de hauteur n'est pas levée par la capture. Texte D :
+        fin du bloc tronqué par la seule hauteur maximale.</p>
+    </section>
+    <p>
+      <a href="/autre.html">Voir plus</a> ·
+      <a href="/nominal.html">Voir plus d'offres</a> ·
+      <button type="submit">Voir plus de résultats</button> ·
+      <button type="button" onclick="document.body.dataset.moins = 'clique'">Voir moins</button>
+    </p>
+    <section id="bas"></section>
+  </main>
+</form>
+<script>
+  // Section chargée au défilement, avec son propre « Show more ».
+  window.addEventListener('scroll', () => {
+    const bas = document.getElementById('bas');
+    if (bas.dataset.charge || window.scrollY + innerHeight < bas.offsetTop) return;
+    bas.dataset.charge = '1';
+    bas.innerHTML = '<p id="e" class="hidden">Texte E : section chargée au défilement puis dépliée.</p>' +
+      '<button type="button" onclick="document.getElementById(\'e\').classList.remove(\'hidden\'); this.remove()">Show more</button>';
+  });
+</script>
+</body>
+</html>

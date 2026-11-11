@@ -142,9 +142,25 @@ _CLOSE_NAMES = re.compile(
     re.IGNORECASE,
 )
 _DIALOGS = '[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog[open]'
+# Libellés de dépliage d'une description tronquée, icônes et ponctuation tolérées (« Voir plus ⌄ », « Lire la
+# suite → », « Afficher la description complète », « Click to see more description »).
 _EXPAND_NAMES = re.compile(
-    r"^\s*(voir plus|lire la suite|afficher plus|afficher la suite|show more|read more|see more)\s*$", re.IGNORECASE
+    r"^[\W_]*(?:"
+    r"(?:voir|lire|afficher|montrer|découvrir|dérouler)\s+(?:plus|la suite|tout|l'intégralité|la description|"
+    r"le descriptif|l'annonce|l'offre|le détail|les détails)"
+    r"|tout\s+(?:afficher|voir|lire)|plus de détails|en lire plus|déplier|développer"
+    r"|cliquez pour (?:voir|afficher|lire) (?:plus|la suite)"
+    r"|(?:show|read|see|view)\s+(?:more|all|full|the full|entire)|click to (?:see|show|read) more|expand"
+    r")\b[^\n]{0,45}$",
+    re.IGNORECASE,
 )
+# Ce qui ressemble à « Voir plus » mais mène ailleurs ou replie : jamais cliqué.
+_EXPAND_EXCLUDED = re.compile(
+    r"\b(?:moins|less|offres?|emplois?|jobs?|postes?|annonces similaires|similaires?|similar|entreprises?|"
+    r"companies|avis|reviews|cookies?|confidentialité|privacy|candidat|apply|postuler|inscri|connexion|sign)",
+    re.IGNORECASE,
+)
+_MAX_EXPAND_CLICKS = 12
 # Masque les surcouches fixes restantes (fenêtres d'inscription, fonds de modale, bandeaux de consentement)
 # sans toucher aux éléments qui portent l'essentiel du texte, puis rétablit le défilement.
 _HIDE_OVERLAYS_JS = """() => {
@@ -391,22 +407,140 @@ _OPEN_DETAILS_JS = """() => {
 }"""
 
 
-def _expand_collapsed(page: Page, deadline: float) -> None:
-    """Déplie les descriptions tronquées (« Voir plus ») ; seuls des boutons sont cliqués, jamais des liens."""
-    try:
-        page.evaluate(_OPEN_DETAILS_JS)
-    except Exception:
-        pass
-    buttons = page.get_by_role("button", name=_EXPAND_NAMES)
-    try:
-        for index in range(min(buttons.count(), 5)):
-            button = buttons.nth(index)
-            if button.is_visible():
-                button.click(timeout=_remaining_ms(deadline, ceiling_ms=1_500))
-    except _CaptureFailure:
-        raise
-    except Exception:
-        return
+# Éléments qui peuvent déplier un texte : boutons, liens sans destination réelle (« # », javascript:), éléments
+# cliquables déclarés (aria-expanded, onclick, tabindex) ; hors en-tête, menus et pied de page. Chaque candidat
+# reçoit un marqueur pour être cliqué par Playwright (vrai clic), son libellé est filtré côté Python.
+_EXPAND_CANDIDATES_JS = """() => {
+    const out = [];
+    const selector = 'button, [role="button"], summary, a, [aria-expanded="false"], [onclick], [tabindex="0"], ' +
+                     'span, div, p';
+    let index = 0;
+    for (const element of document.querySelectorAll(selector)) {
+        if (element.dataset.jobradarExpanded) continue;
+        if (element.closest('header, nav, footer, [role="navigation"], [role="banner"], [role="menu"]')) continue;
+        const tag = element.tagName.toLowerCase();
+        // Bouton d'envoi d'un formulaire (candidature, recherche) : jamais, sauf s'il déclare déplier un contenu.
+        if (tag === 'button' && element.form && element.type === 'submit' &&
+            !element.hasAttribute('aria-expanded') && !element.hasAttribute('aria-controls')) continue;
+        if (tag === 'a') {
+            const href = (element.getAttribute('href') || '').trim();
+            if (href && !href.startsWith('#') && !href.toLowerCase().startsWith('javascript:')) continue;
+        }
+        if (['span', 'div', 'p'].includes(tag)) {
+            // Un conteneur n'est candidat que s'il est petit, cliquable et sans enfant interactif.
+            if (element.children.length > 2 || element.querySelector('a, button, input')) continue;
+            if (getComputedStyle(element).cursor !== 'pointer') continue;
+        }
+        const label = ((element.innerText || '') + ' ' + (element.getAttribute('aria-label') || '')).trim();
+        if (!label || label.length > 90) continue;
+        const box = element.getBoundingClientRect();
+        if (box.width === 0 || box.height === 0) continue;
+        const style = getComputedStyle(element);
+        if (style.visibility === 'hidden' || style.display === 'none') continue;
+        element.dataset.jobradarCandidate = String(index);
+        out.push({index, text: (element.innerText || '').trim(), aria: element.getAttribute('aria-label') || ''});
+        index += 1;
+    }
+    return out;
+}"""
+
+# Descriptions tronquées par la seule feuille de style (hauteur maximale ou nombre de lignes limité, texte coupé
+# sous un dégradé) : la limite est levée sur le bloc de texte, sans toucher à la mise en page autour.
+_UNCLAMP_JS = """() => {
+    let released = 0;
+    for (const element of document.querySelectorAll('body *')) {
+        if (element.closest('header, nav, footer, [role="navigation"], [role="banner"], [role="dialog"]')) continue;
+        const style = getComputedStyle(element);
+        const clamped = style.webkitLineClamp && style.webkitLineClamp !== 'none';
+        const capped = style.maxHeight !== 'none' && (style.overflowY === 'hidden' || style.overflowY === 'clip');
+        if (!clamped && !capped) continue;
+        if (element.scrollHeight <= element.clientHeight + 16) continue;
+        if ((element.innerText || '').trim().length < 150) continue;
+        element.style.setProperty('-webkit-line-clamp', 'unset', 'important');
+        element.style.setProperty('line-clamp', 'unset', 'important');
+        element.style.setProperty('max-height', 'none', 'important');
+        element.style.setProperty('overflow', 'visible', 'important');
+        released += 1;
+    }
+    return released;
+}"""
+
+
+def _same_document(before: str, after: str) -> bool:
+    return before.split("#", 1)[0] == after.split("#", 1)[0]
+
+
+def _expand_in_frame(page: Page, frame: Any, deadline: float, budget: int) -> int:
+    """Clique les commandes « Voir plus » d'un document ; revient en arrière si un clic a quitté l'offre."""
+    clicked = 0
+    for _ in range(3):  # un dépliage peut révéler un autre « Voir plus » (sections imbriquées)
+        try:
+            candidates = frame.evaluate(_EXPAND_CANDIDATES_JS)
+        except Exception:
+            return clicked
+        targets = []
+        for candidate in candidates:
+            labels = [" ".join(str(candidate.get(key) or "").split()) for key in ("text", "aria")]
+            if any(_EXPAND_NAMES.match(label) for label in labels if label) \
+                    and not any(_EXPAND_EXCLUDED.search(label) for label in labels if label):
+                targets.append(candidate["index"])
+        if not targets:
+            return clicked
+        progressed = False
+        for index in targets:
+            if clicked >= budget:
+                return clicked
+            target = frame.locator(f'[data-jobradar-candidate="{index}"]').first
+            before = page.url
+            try:
+                target.evaluate("element => { element.dataset.jobradarExpanded = '1'; }")
+                target.scroll_into_view_if_needed(timeout=_remaining_ms(deadline, ceiling_ms=1_000))
+                target.click(timeout=_remaining_ms(deadline, ceiling_ms=1_500))
+            except _CaptureFailure:
+                raise
+            except Exception:
+                continue
+            clicked += 1
+            progressed = True
+            page.wait_for_timeout(min(350, _remaining_ms(deadline)))
+            if not _same_document(before, page.url):
+                # Le clic a ouvert une autre page : retour à l'offre, la capture porte sur elle seule.
+                _LOGGER.info("Un « Voir plus » a quitté l'offre (%s) : retour à la page de l'offre.", page.url)
+                try:
+                    page.go_back(wait_until="domcontentloaded", timeout=_remaining_ms(deadline, ceiling_ms=8_000))
+                except _CaptureFailure:
+                    raise
+                except Exception:
+                    page.goto(before, wait_until="domcontentloaded", timeout=_remaining_ms(deadline, ceiling_ms=10_000))
+                return clicked
+        if not progressed:
+            return clicked
+    return clicked
+
+
+def _expand_collapsed(page: Page, deadline: float) -> int:
+    """Déplie les descriptions tronquées : sections <details>, commandes « Voir plus » (boutons, liens sans
+    destination, éléments cliquables), puis limites de hauteur purement CSS. Renvoie le nombre de clics."""
+    clicked = 0
+    for frame in page.frames[:6]:
+        try:
+            frame.evaluate(_OPEN_DETAILS_JS)
+        except Exception:
+            pass
+        try:
+            clicked += _expand_in_frame(page, frame, deadline, _MAX_EXPAND_CLICKS - clicked)
+        except _CaptureFailure:
+            raise
+        except Exception as exc:
+            _LOGGER.debug("Dépliage interrompu : %s", exc)
+        if clicked >= _MAX_EXPAND_CLICKS:
+            break
+    for frame in page.frames[:6]:
+        try:
+            frame.evaluate(_UNCLAMP_JS)
+        except Exception:
+            pass
+    return clicked
 
 
 def _document_size(page: Page) -> tuple[int, int]:
@@ -776,6 +910,9 @@ def _capture_page(page: Page, url: str, *, deadline: float, headless: bool) -> _
         # Certains bandeaux et fenêtres n'apparaissent qu'après un délai ou au défilement.
         _dismiss_cookie_banner(page, deadline)
         _dismiss_overlays(page, deadline)
+        # Contenu chargé au défilement : il peut porter son propre « Voir plus ».
+        if _expand_collapsed(page, deadline):
+            _scroll_page(page, deadline)
         _validate_page(page)
         png = _screenshot(page)
         notes = () if png is not None else (_PNG_DROPPED,)
