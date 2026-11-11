@@ -781,6 +781,7 @@ def _fill_identity(document: DocumentObject, template_map: TemplateMap, resolved
         for (p, parent), text in zip(contact_refs, groups, strict=False):
             if text:
                 _set_text(p, parent, text)
+                _plain_runs(p)
             else:
                 _remove(p)
     elif lines:
@@ -1009,6 +1010,57 @@ def fill_letter(document: DocumentObject, template_map: TemplateMap, letter: dic
         if part_root is not None:
             _drop_textbox_fallbacks(part_root[0])
     return warnings
+
+
+def _plain_runs(p: etree._Element) -> None:
+    """Coordonnées réécrites : sans le style de lien hérité d'un e-mail du modèle (soulignement, couleur de lien),
+    un numéro de téléphone ou une ville ne doivent pas ressembler à un lien."""
+    for rpr in p.iter(qn("w:rPr")):
+        for node in list(rpr):
+            if node.tag == qn("w:u") or (node.tag == qn("w:rStyle") and re.search(
+                    r"hyperlink|lienhypertexte|lien", node.get(qn("w:val"), ""), re.IGNORECASE)):
+                rpr.remove(node)
+
+
+# Resserrement d'une lettre remplie dans le DOCX d'origine : (marges latérales, marge haute) en twips et plafond des
+# espaces avant/après un paragraphe, par niveau. Le niveau 1 est toujours appliqué, le niveau 2 si la page déborde.
+_LETTER_COMPACT = {1: (1134, 850, 160), 2: (907, 680, 80)}
+
+
+def compact_letter(document: DocumentObject, level: int) -> None:
+    """Réduit marges et espaces d'une lettre pour qu'elle tienne sur une page, sans toucher aux polices."""
+    side, top, limit = _LETTER_COMPACT[level]
+    for section in document.sections:
+        sect = section._sectPr.find(qn("w:pgMar"))
+        if sect is None:
+            continue
+        for attribute, cap in (("w:left", side), ("w:right", side), ("w:top", top)):
+            value = sect.get(qn(attribute))
+            if value and value.lstrip("-").isdigit() and int(value) > cap:
+                sect.set(qn(attribute), str(cap))
+    spacings = list(document.element.body.iter(qn("w:spacing")))
+    spacings += list(document.styles.element.iter(qn("w:spacing")))
+    for spacing in spacings:
+        if spacing.getparent() is None or spacing.getparent().tag != qn("w:pPr"):
+            continue
+        for attribute in ("w:before", "w:after"):
+            value = spacing.get(qn(attribute))
+            if value and value.isdigit() and int(value) > limit:
+                spacing.set(qn(attribute), str(limit))
+        for attribute in ("w:beforeAutospacing", "w:afterAutospacing"):
+            if spacing.get(qn(attribute)) in {"1", "true", "on"}:
+                spacing.set(qn(attribute), "0")
+    # Lignes vides successives : une seule est gardée (aucune au niveau 2).
+    previous_empty = False
+    for p in list(document.element.body.iter(qn("w:p"))):
+        if p.getparent() is None or p.getparent().tag != qn("w:body"):
+            continue
+        empty = (not compact_text(paragraph_text(p)) and not _has_drawing(p)
+                 and p.find(f"{qn('w:pPr')}/{qn('w:sectPr')}") is None)
+        if empty and (previous_empty or level >= 2):
+            p.getparent().remove(p)
+            continue
+        previous_empty = empty
 
 
 def open_template(template_map: TemplateMap) -> DocumentObject:

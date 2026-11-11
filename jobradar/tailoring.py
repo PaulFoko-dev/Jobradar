@@ -537,20 +537,23 @@ def _repair_cv(composition: dict, ctx: _Context) -> list[str]:
 
 
 def _default_recipient(offer: dict | None, language: str) -> list[str]:
-    """Bloc destinataire de repli, tiré de l'offre seule : service, entreprise, lieu."""
+    """Destinataire sur une seule ligne, « Entreprise, lieu » (ex. « EY, Paris »), tiré de l'offre seule."""
     offer = offer or {}
-    company, location = " ".join(str(offer.get("company") or "").split()), " ".join(str(offer.get("location") or "").split())
+    company = " ".join(str(offer.get("company") or "").split())
     if not company:
         return []
-    service = "Recruitment team" if language == "en" else "Service recrutement"
-    return [service, company, *([location] if location else [])]
+    analysis = offer.get("analysis") if isinstance(offer.get("analysis"), dict) else {}
+    place = " ".join(str(analysis.get("city") or offer.get("location") or "").split())
+    # « Paris / Île-de-France », « Paris (75) », « Paris, France » -> « Paris » (les tirets d'un nom sont gardés).
+    place = re.split(r"\s*(?:/|,|\(|\||\s[-–—]\s)\s*", place, maxsplit=1)[0].strip()
+    return [", ".join(part for part in (company, place) if part)]
 
 
 def _assemble_letter(raw: dict, *, language: str, base_id: str | None, template: dict,
                      offer: dict | None = None) -> dict:
     recipient = [" ".join(str(line).split()) for line in raw.get("recipient") or [] if str(line).strip()][:6]
-    company = " ".join(str((offer or {}).get("company") or "").split())
-    if not recipient or (company and not any(mentions(line, company) for line in recipient)):
+    if offer and " ".join(str(offer.get("company") or "").split()):
+        # Format voulu par l'utilisateur : « Entreprise, lieu » sur une ligne, sans « À l'attention de… ».
         recipient = _default_recipient(offer, language)
     return {"kind": "lettre", "language": language, "base_source_id": base_id, "template": template,
             "recipient": recipient,

@@ -166,6 +166,23 @@ def test_original_letter_is_mapped_and_filled(tmp_path: Path) -> None:
     assert report.readability == 100, [issue["message"] for issue in report.issues]
 
 
+def test_original_letter_is_tightened_and_contacts_are_not_link_styled(tmp_path: Path) -> None:
+    _, result, _, document = _fill(tmp_path, modeles.letter, "lettre_fr")
+    section = document.sections[0]
+    # Marges et espaces resserrés (demande de l'utilisateur) : 2 cm sur les côtés, 1,5 cm en haut au plus.
+    assert section.left_margin.cm <= 2.01 and section.right_margin.cm <= 2.01
+    assert section.top_margin.cm <= 1.51
+    for spacing in document.element.body.iter(qn("w:spacing")):
+        for attribute in ("w:before", "w:after"):
+            value = spacing.get(qn(attribute))
+            assert value is None or int(value) <= 160
+    texts = [paragraph_text(p) for p in story_paragraphs(document.element.body)]
+    assert not any(not a and not b for a, b in zip(texts, texts[1:], strict=False)), "lignes vides en double"
+    contact = _paragraph(document, "Paris · ")
+    assert all(run.font.underline in (None, False) for run in contact.runs)
+    assert not any("dépasse une page" in warning for warning in result.warnings)
+
+
 def test_letter_with_date_before_recipient_drops_the_old_recipient(tmp_path: Path) -> None:
     mapping, _, report, document = _fill(tmp_path, lambda path: modeles.letter(path, date_first=True), "lettre_fr")
     assert {"letter_date", "letter_recipient"} <= {s["type"] for s in mapping.sections}

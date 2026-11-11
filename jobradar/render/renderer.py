@@ -32,7 +32,7 @@ from .latex import letter_source as latex_letter_source
 from .layout_docx import cv_layout_docx
 from .layout_html import column_boxes, cv_layout_html
 from .models import PdfTemplateMap, RenderError, RenderResult, TemplateMap
-from .template import fill_cv, fill_letter, finish, open_template
+from .template import compact_letter, fill_cv, fill_letter, finish, open_template
 
 _NO_LIBREOFFICE = (
     "LibreOffice n'est pas installé (ou sa conversion a échoué) : le PDF est un rendu approché du DOCX "
@@ -309,12 +309,19 @@ def render_letter(
         warnings += template_map.issues
     else:
         assert template_map is not None
-        document = open_template(template_map)
-        warnings += fill_letter(document, template_map, letter, identity)
-        finish(document, title, name)
-        docx = _docx_bytes(document)
-        pdf = _original_pdf(document, docx, title=title, author=name, language=language, warnings=warnings)
-        pages = chromium.page_count(pdf)
+        base = list(warnings)
+        for level in (1, 2):
+            # Marges et espaces resserrés (niveau 1 toujours, niveau 2 si la lettre déborde encore).
+            warnings = list(base)
+            document = open_template(template_map)
+            warnings += fill_letter(document, template_map, letter, identity)
+            compact_letter(document, level)
+            finish(document, title, name)
+            docx = _docx_bytes(document)
+            pdf = _original_pdf(document, docx, title=title, author=name, language=language, warnings=warnings)
+            pages = chromium.page_count(pdf)
+            if pages <= 1:
+                break
     warnings += _page_warning(pages, language, kind="lettre")
     if not compact_text(name):
         warnings.append("L'identité ne contient pas de nom : le document n'est pas signé.")

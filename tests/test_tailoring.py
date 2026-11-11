@@ -466,11 +466,20 @@ def test_letter_recipient_targets_the_offer_company(assistant, application):
     _calls, replies = assistant
     replies.append(tailored(letter=valid_letter() | {"recipient": ["Ancienne Société", "69000 Lyon"]}))
     result = tailoring.prepare(application["id"], kinds=["cv", "lettre"])
-    assert result["letter"]["recipient"] == ["Service recrutement", "CyberCo"]
+    # Format voulu : « Entreprise, lieu » sur une seule ligne, quoi que propose l'assistant.
+    assert result["letter"]["recipient"] == ["CyberCo"]
 
     replies.append(tailored(letter=valid_letter() | {"recipient": ["Direction de la sécurité", "CyberCo"]}))
     result = tailoring.prepare(application["id"], kinds=["cv", "lettre"])
-    assert result["letter"]["recipient"] == ["Direction de la sécurité", "CyberCo"]
+    assert result["letter"]["recipient"] == ["CyberCo"]
+
+
+@pytest.mark.parametrize(("location", "expected"), [
+    ("Paris / Île-de-France", "EY, Paris"), ("Paris (75)", "EY, Paris"), ("Saint-Denis, France", "EY, Saint-Denis"),
+    ("Île-de-France", "EY, Île-de-France"), ("Lyon - Rhône", "EY, Lyon"), ("", "EY"),
+])
+def test_recipient_is_company_and_city_on_one_line(location, expected):
+    assert tailoring._default_recipient({"company": "EY", "location": location}, "fr") == [expected]
 
 
 def test_letter_validator_checks_recipient(saved_profile):
