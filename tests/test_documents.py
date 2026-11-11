@@ -514,6 +514,38 @@ def test_sealed_template_source_is_read_from_a_private_plain_copy(client, fake_r
         vault.lock()
 
 
+def test_rendered_documents_are_sealed_and_still_checked_and_served_in_clear(client, fake_render, monkeypatch):
+    from jobradar import private_io, vault
+
+    monkeypatch.setenv(vault.ENV_KEY, base64.urlsafe_b64encode(os.urandom(32)).decode())
+    vault.lock()
+    vault.init()
+    try:
+        seed_profile()
+        application = create_archived_application(client)
+        response = render(client, application)
+        assert response.status_code == 200, response.text
+        document = response.json()["documents"][0]
+        directory = archive.directory_of(application["id"])
+        stored = [directory / item["path"] for item in document["files"]]
+        assert stored and all(private_io.is_sealed(path) for path in stored), "chiffrés dès le rendu"
+
+        seen = {}
+        original = fake_render.ats_check
+
+        def ats_check(pdf_path, **kwargs):
+            seen["pdf"] = Path(pdf_path).read_bytes()
+            return original(pdf_path, **kwargs)
+
+        fake_render.ats_check = ats_check
+        assert tailoring.current_check(document["id"])["ok"] is True
+        assert seen["pdf"].startswith(b"%PDF-"), "le contrôle de fraîcheur relit une copie déchiffrée"
+        served = client.get(f"/api/documents/{document['id']}/file", params={"name": document["files"][0]["name"]})
+        assert served.content.startswith(b"%PDF-")
+    finally:
+        vault.lock()
+
+
 def test_currency_check_skips_a_columnar_cv_docx(client, fake_render):
     seed_profile()
     fake_render.render_cv = _render_with_docx_flag(fake_render, False)

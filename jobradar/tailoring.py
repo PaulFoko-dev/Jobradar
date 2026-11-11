@@ -1624,6 +1624,7 @@ def _render_one(render: Any, kind: str, content: dict, data: dict, application: 
         target = out_dir / produced.name
         if produced.resolve() != target.resolve():
             shutil.move(str(produced), target)
+        private_io.seal_file(target)  # chiffré dès le contrôle fait, sans attendre le balayage du coffre
         paths.append(target)
     return paths, ats
 
@@ -1757,9 +1758,11 @@ def current_check(document_id: int) -> dict:
         if key in _CURRENT_CHECKS:
             return _CURRENT_CHECKS[key]
     check_docx = docx is not None and docx.is_file() and (document.get("ats") or {}).get("docx_checked", True)
-    report = _report_json(_render_module().ats_check(
-        pdf, composition=document["composition"], identity=identity, offer_keywords=[], owned_keywords=[],
-        docx_path=docx if check_docx else None))
+    # Les documents de l'archive sont chiffrés au repos : la relecture se fait sur des copies déchiffrées.
+    with private_io.plain_copies({"pdf": str(pdf)} | ({"docx": str(docx)} if check_docx else {})) as copies:
+        report = _report_json(_render_module().ats_check(
+            Path(copies["pdf"]), composition=document["composition"], identity=identity, offer_keywords=[],
+            owned_keywords=[], docx_path=Path(copies["docx"]) if check_docx else None))
     if report.get("ready"):
         result = {"ok": True, "message": None}
     else:

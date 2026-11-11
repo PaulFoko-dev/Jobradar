@@ -1,6 +1,7 @@
 """Analyse d'un PDF de référence : mise en page complète (``pdf_layout``) et, à défaut, police et palette."""
 from __future__ import annotations
 
+import shutil
 import tempfile
 from collections import Counter
 from pathlib import Path
@@ -42,17 +43,23 @@ def _as_pdf(path: Path) -> Path:
 
     directory = Path(tempfile.mkdtemp(prefix="jobradar-modele-"))
     target = directory / (path.stem + ".pdf")
-    document = Document(str(path))
-    target.write_bytes(docx_bytes_to_pdf(document, path.read_bytes()))
+    try:
+        document = Document(str(path))
+        target.write_bytes(docx_bytes_to_pdf(document, path.read_bytes()))
+    except BaseException:
+        shutil.rmtree(directory, ignore_errors=True)
+        raise
     return target
 
 
 def analyze_pdf_template(path: Path) -> PdfTemplateMap:
     """Extrait la mise en page (``pdf_layout``), la police et la palette d'un modèle PDF (ou DOCX, converti) ;
     aucune donnée n'est envoyée à un service externe."""
+    source = Path(path)
+    converted: Path | None = None
     try:
-        source = Path(path)
         path = _as_pdf(source)
+        converted = path if path != source else None
         reader = PdfReader(path)
         if not reader.pages:
             raise RenderError("Le modèle PDF ne contient aucune page.")
@@ -90,3 +97,6 @@ def analyze_pdf_template(path: Path) -> PdfTemplateMap:
         raise
     except Exception as exc:
         raise RenderError("Le style du modèle PDF n'a pas pu être analysé.") from exc
+    finally:
+        if converted is not None:  # conversion en clair d'un CV personnel : jamais laissée dans /tmp
+            shutil.rmtree(converted.parent, ignore_errors=True)
