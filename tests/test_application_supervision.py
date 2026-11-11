@@ -407,6 +407,14 @@ STUCK = """<!doctype html><html lang="fr"><body><main><h1>Stage SOC</h1>
 <button type="button">Je suis intéressé(e)</button></main></body></html>"""
 
 
+# JobTeaser : un widget de discussion flottant (cadre avec des champs) ne doit jamais être pris pour le formulaire.
+CHAT_WIDGET_PAGE = INTERESTED.replace("</body></html>", """<iframe src="/widget-discussion" title="Assistant"
+style="position:fixed;left:16px;bottom:16px;width:90px;height:90px;border:0"></iframe></body></html>""")
+CHAT_WIDGET = """<!doctype html><html lang="fr"><body><form><label for="n">Votre nom</label><input id="n" name="n">
+<label for="m">Votre e-mail</label><input id="m" name="m" type="email"><label for="q">Message</label>
+<textarea id="q" name="q"></textarea><button type="button">Envoyer</button></form></body></html>"""
+
+
 class _Site(http.server.BaseHTTPRequestHandler):
     posts: list[tuple[str, bytes]] = []
 
@@ -415,6 +423,7 @@ class _Site(http.server.BaseHTTPRequestHandler):
                  "/atypique": UNUSUAL, "/surgissante": OVERLAY, "/pays": RESET, "/cadre": FRAMED, "/telephone": NATIONAL, "/suivant-bloque": STALLED_NEXT, "/compte-workday": MID_ACCOUNT,
                  "/cadre-connexion": REFRAMED, "/genre": SENSITIVE_ONLY, "/listes": LISTBOX_STEP, "/connexion-cadre": REFRAMED_LOGIN, "/formulaire-cadre": FRAME_FORM,
                  "/compte-en-cours": ACCOUNT.split("<script>")[0] + "</body></html>",
+                 "/offre-widget": CHAT_WIDGET_PAGE, "/widget-discussion": CHAT_WIDGET,
                  "/merci": "<html><body><h1>Merci pour votre candidature</h1></body></html>"}
         body = pages.get(self.path)
         self.send_response(200 if body else 404)
@@ -757,6 +766,19 @@ def test_form_inside_an_iframe_is_opened_directly(client, site, supervised_brows
     assert saved["status"] == "submitted", (saved["intervention"], _journal(attempt))
     assert [path for path, _ in _Site.posts] == ["/envoi"]
     assert "cadre intégré : ouverture directe" in _journal(attempt)
+
+
+def test_chat_widget_frame_is_never_taken_for_the_application_form(client, site, supervised_browser,
+                                                                   monkeypatch) -> None:
+    _scripted_ai(monkeypatch)
+    attempt = _claimed_attempt(client, f"{site}/offre-widget")
+
+    application_browser.process(attempt)
+
+    saved = db.get_application_attempt(attempt["id"])
+    assert saved["status"] == "submitted", (saved["intervention"], _journal(attempt))
+    assert [path for path, _ in _Site.posts] == ["/envoi"]
+    assert "cadre intégré" not in _journal(attempt)
 
 
 def test_phone_refused_in_international_format_is_retyped_nationally(client, site, supervised_browser,

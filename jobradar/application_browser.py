@@ -1902,6 +1902,46 @@ COUNT_CONTROLS_JS = r"""() => [...document.querySelectorAll('input,select,textar
   && (el.getClientRects().length > 0 || (el.type || '').toLowerCase() === 'file')).length"""
 
 
+# Cadres qui ne sont jamais un formulaire de candidature : discussion et assistance, consentement, mesure
+# d'audience, publicité, vidéo, réseaux sociaux (le widget Wonderchat de JobTeaser contient des champs de saisie).
+_WIDGET_FRAME = re.compile(
+    r"wonderchat|intercom|crisp\.chat|drift|zendesk|zdassets|hubspot|hs-scripts|tawk\.to|livechat|freshchat|"
+    r"freshdesk|olark|tidio|smartsupp|userlike|botpress|landbot|chatbot|/chat|chat\.|helpcenter|helpdesk|"
+    r"axeptio|didomi|onetrust|cookiebot|consent|trustarc|usercentrics|google-analytics|googletagmanager|"
+    r"doubleclick|facebook|youtube|vimeo|linkedin\.com/(?:embed|insight)|twitter|hotjar|recaptcha|hcaptcha",
+    re.IGNORECASE,
+)
+_MIN_FRAME_SIZE = (320, 240)  # un formulaire intégré occupe une vraie place dans la page ; un widget flottant non
+# Contenu d'un cadre qui ressemble à une candidature (CV, ou e-mail et nom) ou à une connexion (mot de passe).
+APPLICATION_LIKE_JS = r"""() => {
+  const controls = [...document.querySelectorAll('input,select,textarea')];
+  const type = el => (el.type || '').toLowerCase();
+  if (controls.some(el => type(el) === 'file' || type(el) === 'password')) return true;
+  const label = el => [el.name, el.id, el.placeholder, el.getAttribute('aria-label'),
+    ...(el.labels ? [...el.labels].map(l => l.innerText) : [])].join(' ').toLowerCase();
+  const email = controls.some(el => type(el) === 'email' || /mail|courriel/.test(label(el)));
+  const name = controls.some(el => /(^|\W)(nom|name|prénom|prenom|surname)(\W|$)/.test(label(el)));
+  return email && name;
+}"""
+
+
+def _frame_is_widget(frame) -> bool:
+    """Widget (discussion, consentement…) ou cadre trop petit ou caché pour porter un formulaire."""
+    if _WIDGET_FRAME.search(frame.url or ""):
+        return True
+    try:
+        element = frame.frame_element()
+        name = " ".join(str(element.get_attribute(key) or "") for key in ("id", "name", "title", "class"))
+        if _WIDGET_FRAME.search(name):
+            return True
+        box = element.bounding_box()
+        if not element.is_visible() or box is None:
+            return True
+        return box["width"] < _MIN_FRAME_SIZE[0] or box["height"] < _MIN_FRAME_SIZE[1]
+    except PlaywrightError:
+        return True
+
+
 def _promote_form_frame(page, seen: set[str]) -> str | None:
     """Formulaire affiché dans un cadre intégré (iCIMS…) : l'onglet ouvre directement l'adresse du cadre.
 
@@ -1918,6 +1958,9 @@ def _promote_form_frame(page, seen: set[str]) -> str | None:
             if not url.startswith("http") or "captcha" in url.casefold() or "challenges.cloudflare" in url:
                 continue
             if frame.evaluate(COUNT_CONTROLS_JS) < 3 and not frame.locator('input[type="password"]').count():
+                continue
+            # Un widget de discussion ou de consentement a aussi des champs : seul un vrai formulaire est suivi.
+            if _frame_is_widget(frame) or not frame.evaluate(APPLICATION_LIKE_JS):
                 continue
             key = url.split("#")[0]
             if key in seen:
