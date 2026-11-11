@@ -693,6 +693,15 @@ def _stage_attachments(page, root, plan: dict, files: dict, journal=None) -> lis
     return staged
 
 
+def _same_phone(item: dict, actual: object, expected: object) -> bool:
+    """Un champ téléphone reformate souvent la saisie (indicatif affiché à part, espaces) : « +33763956780 »,
+    « 07 63 95 67 80 » et « 7 63 95 67 80 » désignent le même numéro (mêmes 9 derniers chiffres)."""
+    if item.get("kind") != "tel" and not str(item.get("source") or "").endswith("phone"):
+        return False
+    want, got = re.sub(r"\D", "", str(expected)), re.sub(r"\D", "", str(actual))
+    return bool(want) and (want == got or (len(want) >= 9 and len(got) >= 9 and want[-9:] == got[-9:]))
+
+
 def _verify_filled(root, plan: dict) -> list[dict]:
     """Relit le DOM après remplissage ; un écart interdit tout clic d'envoi."""
     _retag(root, plan)
@@ -725,7 +734,7 @@ def _verify_filled(root, plan: dict) -> list[dict]:
             issues.append({"label": item["label"], "reason": "champ devenu inaccessible"})
             continue
         expected = bool(item["value"]) if item["kind"] in {"file", "checkbox", "radio"} else str(item["value"])
-        if actual != expected:
+        if actual != expected and not _same_phone(item, actual, expected):
             issues.append({"label": item["label"], "reason": "valeur relue différente"})
     return issues
 

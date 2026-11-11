@@ -91,6 +91,26 @@ def test_secondary_address_and_country_code_fields_are_not_filled_with_the_addre
     assert fill_plan(fields, candidate, {})["values"] == []
 
 
+@pytest.mark.parametrize("label", [
+    "Second nom de famille", "Second last name",
+    "Emplacement préféré pour le bureau EY (pays/région)",
+    "Préférences d'emplacement supplémentaires pour le bureau EY (ville)", "Preferred office location (city)",
+])
+def test_second_surname_and_preference_questions_are_not_filled_with_the_profile(label) -> None:
+    # Yello (EY) : ces champs avaient reçu « FOKO », la région et la ville de résidence du candidat.
+    fields = [Field(name="field", label=label, kind="text", required=False, selector="#field")]
+    candidate = {"identity": {"full_name": "Alice Martin", "region": "Seine-et-Marne", "residence_city": "Meaux",
+                              "country": "France"}}
+    assert fill_plan(fields, candidate, {})["values"] == []
+
+
+def test_address_city_and_region_are_still_filled() -> None:
+    fields = [Field(name="city", label="Ville", kind="text", required=True, selector="#city"),
+              Field(name="region", label="Région", kind="text", required=True, selector="#region")]
+    candidate = {"identity": {"region": "Seine-et-Marne", "residence_city": "Meaux"}}
+    assert [item["value"] for item in fill_plan(fields, candidate, {})["values"]] == ["Meaux", "Seine-et-Marne"]
+
+
 def test_sensitive_required_question_always_requires_user_decision() -> None:
     fields = adapter_for("smartrecruiters").parse(
         (FIXTURES / "smartrecruiters.html").read_text(encoding="utf-8")

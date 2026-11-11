@@ -591,7 +591,11 @@ def _css_string(value: str) -> str:
 
 
 MIDDLE_NAME_TERMS = ("deuxieme prenom", "second prenom", "autres prenoms", "middle name", "middlename",
-                     "second name")
+                     "second name", "second nom", "deuxieme nom", "second last name", "second surname",
+                     "second family name", "maternal")
+# Souhait (bureau, lieu de travail préféré) et non adresse du candidat : jamais rempli avec la ville ou la région.
+PREFERENCE_TERMS = ("prefere", "preferred", "preference", "souhaite", "desired", "wished", "bureau", "office",
+                    "lieu de travail", "work location", "relocat", "mobilite")
 SOURCE_QUESTION_TERMS = ("nous avez connu", "avez vous connu", "avez connu", "connu cette offre", "connu l offre",
                          "connu notre", "nous connaissez", "how did you hear", "how did you find", "where did you hear",
                          "where did you find", "par quel biais", "par quel moyen", "comment avez vous trouve",
@@ -778,6 +782,9 @@ def fill_plan(fields: list[Field], candidate: dict, documents: dict[str, str], *
                         continue
                     if terms is COUNTRY_TERMS and any(word in folded for word in PHONE_CODE_TERMS):
                         continue  # « Country code » attend un indicatif, pas « France »
+                    if (terms in (REGION_TERMS, ADDRESS_TERMS, COUNTRY_TERMS) or terms == known[12][0]) \
+                            and any(word in folded for word in PREFERENCE_TERMS):
+                        continue  # « Emplacement préféré pour le bureau (pays/région) » : un souhait, pas l'adresse
                     if terms == known[7][0] and any(word in folded for word in (*PHONE_CODE_TERMS, "extension", "ext ")):
                         continue  # « Country Phone Code », « Phone Extension » : pas le numéro
                     if (terms == known[7][0] and field.maxlength and len(str(candidate_value)) > field.maxlength

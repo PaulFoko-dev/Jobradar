@@ -302,3 +302,13 @@ def test_onglet_ouvert_lentement_par_postuler_est_attendu() -> None:
         target.click()
         assert len(application_browser._new_tabs(page, before, wait=True)) == 1
         browser.close()
+
+
+def test_reformatted_phone_is_the_same_number() -> None:
+    from jobradar.application_browser import _same_phone
+
+    item = {"kind": "tel", "source": "profil:phone"}
+    assert _same_phone(item, "07 63 95 67 80", "+33763956780")
+    assert _same_phone(item, "7 63 95 67 80", "+33 7 63 95 67 80")
+    assert not _same_phone(item, "07 63 95 67 81", "+33763956780")
+    assert not _same_phone({"kind": "text", "source": "profil:email"}, "a", "b")
