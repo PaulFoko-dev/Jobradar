@@ -112,6 +112,13 @@ def test_double_lancement_refuse_et_reprise_apres_arret(make_offer, monkeypatch,
     assert db.get_preparation_job(running["id"])["status"] == "queued"
 
 
+def test_une_demande_manuelle_passe_avant_les_preparations_automatiques(make_offer):
+    automatic = db.create_preparation_job(_application(make_offer)["id"], origin="auto", params={})
+    manual = db.create_preparation_job(_application(make_offer)["id"], origin="manual", params={})
+    assert db.claim_next_preparation_job()["id"] == manual["id"]
+    assert db.claim_next_preparation_job()["id"] == automatic["id"]
+
+
 def test_un_echec_est_enregistre_sans_nouvel_essai(make_offer, monkeypatch, quiet_queue):
     application = _application(make_offer)
     monkeypatch.setattr(tailoring, "check_preparation", lambda *_a, **_k: None)

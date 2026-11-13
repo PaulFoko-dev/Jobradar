@@ -1585,11 +1585,13 @@ def latest_preparation_job(application_id: int) -> dict | None:
 
 
 def claim_next_preparation_job() -> dict | None:
-    """Réserve atomiquement la plus ancienne préparation en attente."""
+    """Réserve atomiquement la plus ancienne préparation en attente ; une demande de l'utilisateur passe avant
+    les préparations automatiques déjà en file (sinon elle attendrait plusieurs appels IA de plusieurs minutes)."""
     timestamp = utc_iso(utcnow(), "started_at")
     with connect() as c:
         row = c.execute(
-            "SELECT id FROM preparation_jobs WHERE status='queued' ORDER BY created_at_utc, id LIMIT 1"
+            "SELECT id FROM preparation_jobs WHERE status='queued'"
+            " ORDER BY origin = 'auto', created_at_utc, id LIMIT 1"
         ).fetchone()
         if row is None:
             return None
