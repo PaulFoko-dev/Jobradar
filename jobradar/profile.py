@@ -304,6 +304,8 @@ def remember_form_answers(answers: list[dict]) -> dict:
             if not question or item.get("kind") == "file" or item.get("sensitive") is True:
                 continue
             raw_value = item.get("value")
+            if re.search(r"\.(?:pdf|docx?|odt|rtf)\s*$", str(raw_value or ""), re.I):
+                continue  # fichier déjà déposé sur le site : propre à cette candidature, jamais une réponse type
             answer = ("Oui" if raw_value else "Non") if isinstance(raw_value, bool) else str(raw_value).strip()
             if not answer:
                 continue

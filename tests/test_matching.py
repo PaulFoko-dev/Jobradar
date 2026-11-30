@@ -165,3 +165,63 @@ def test_offers_leading_to_the_same_application_page_are_one_offer() -> None:
     assert target_key("https://fr.indeed.com/viewjob?jk=1&from=x") != target_key("https://fr.indeed.com/viewjob?jk=2")
     assert target_key("https://careers.example.com/job/Apply?jobId=7&utm_source=a") == \
         target_key("https://careers.example.com/job/Apply/?utm_source=b&jobId=7")
+
+
+def test_domain_filter_uses_skills_and_word_stems():
+    from jobradar.matching import relevance
+    crit = {
+        "domain": "Cybersécurité / Sécurité informatique",
+        "include_keywords": ["cybersécurité", "SOC", "pentest", "réponse à incident"],
+        "titles": ["Stagiaire analyste SOC"],
+        "skills": ["IAM (Active Directory, Azure AD)", "SIEM (Splunk, QRadar)"],
+        "contract_types": ["cdi"],
+    }
+
+    def offer(title, desc=""):
+        return {"title": title, "description": desc, "date_posted": None}
+
+    # compétence citée dans l'intitulé
+    assert relevance(offer("Stage - Active Directory, une cible de choix pour les attaquants"), crit) is None
+    # racine « securi » dans l'intitulé, confirmée par la description
+    assert relevance(offer("Stage - Sécurisation des accès à privilège", "Au sein de l'équipe SOC…"), crit) is None
+    # racine seule sans confirmation : écartée
+    assert relevance(offer("Stage - Sécurisation des accès", "Gestion de projet."), crit) == "hors domaine"
+    # « incident response » ne doit pas faire passer un poste de « responsable »
+    assert relevance(offer("Responsable commercial", "SOC"), crit) == "hors domaine"
+    assert relevance(offer("Analyste Private Equity", "Fonds d'investissement."), crit) == "hors domaine"
+
+
+def _analysis(**overrides):
+    base = {"domain_score": 38, "contract_fit": "exact", "education_fit": "compatible", "duration_fit": "compatible",
+            "start_date_fit": "compatible", "in_zone": True, "clearance_required": False, "profile_fit": 70}
+    return base | overrides
+
+
+def test_final_score_follows_the_fixed_scale():
+    from jobradar.matching import final_score
+    score, lines, cap = final_score(_analysis(), {}, has_profile=False)
+    assert (score, cap) == (38 + 25 + 20 + 15, 100)
+    assert lines[0] == "Métier : 38/40"
+    # date de début inconnue : quelques points en moins, pas un 100 à égalité avec une offre complète
+    assert final_score(_analysis(start_date_fit="inconnu"), {}, has_profile=False)[0] == 95
+    # date de début incompatible : plafonnée sous les meilleures offres
+    assert final_score(_analysis(start_date_fit="incompatible"), {}, has_profile=False)[:3:2] == (75, 75)
+
+
+def test_final_score_caps_wrong_job_contract_and_clearance():
+    from jobradar.matching import final_score
+    assert final_score(_analysis(domain_score=10), {}, has_profile=False)[0] == 25
+    assert final_score(_analysis(contract_fit="autre"), {}, has_profile=False)[2] == 30
+    crit = {"summary": "Exclure les postes exigeant une habilitation secret défense."}
+    score, lines, cap = final_score(_analysis(clearance_required=True), crit, has_profile=False)
+    assert (score, cap) == (30, 30) and "habilitation" in lines[-1]
+    # sans exclusion demandée, l'habilitation reste un simple point d'attention
+    assert final_score(_analysis(clearance_required=True), {}, has_profile=False)[0] == 98
+
+
+def test_final_score_blends_profile_fit():
+    from jobradar.matching import final_score
+    strong = final_score(_analysis(profile_fit=90), {}, has_profile=True)[0]
+    weak, lines, _ = final_score(_analysis(profile_fit=20), {}, has_profile=True)
+    assert strong == round(98 * 0.7 + 90 * 0.3) and weak == round(98 * 0.7 + 20 * 0.3)
+    assert "profil" in lines[-1]

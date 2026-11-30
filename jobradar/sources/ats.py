@@ -4,11 +4,13 @@ Les entreprises à surveiller se déclarent dans data/config.json → "companies
 ajoute le catalogue de groups.py. On récupère leurs offres (Workday : recherche par mot-clé côté serveur, faute
 de pouvoir tout lister) puis on garde celles dont l'intitulé contient un mot-clé de la recherche.
 """
+import re
 from datetime import datetime, timezone
 
 import httpx
 
-from .common import HEADERS, html_to_text, matches_any, polite_pause
+from . import geo
+from .common import HEADERS, html_to_text, matches_any, norm, polite_pause
 
 
 def _greenhouse(client, c, _criteria):
@@ -162,16 +164,30 @@ EARLY_CAREER = {"stage", "alternance", "professionnalisation", "vie"}
 EARLY_CAREER_TITLE = ["stage", "stagiaire", "intern", "trainee", "alternan", "apprenti", "v.i.e", "vie ", "graduate"]
 
 
+def _zone_names(criteria: dict) -> list[str]:
+    """Noms sous lesquels une zone peut apparaître dans une offre : « allemagne », « germany », « berlin »…"""
+    names = {"france", "remote"}
+    for loc in criteria.get("locations", []):
+        names.add(norm(loc["label"]))
+        names.update(geo.COUNTRIES[geo.country_of(loc)][0])
+        names.add(norm(geo.COUNTRIES[geo.country_of(loc)][1]))
+        if city := geo.city_of(loc):
+            names.add(norm(city))
+    return sorted(n for n in names if n)
+
+
 def _in_zone(location: str | None, criteria: dict) -> bool:
     """Pré-filtre grossier : France ou une des zones demandées (l'IA affine ensuite)."""
     if not location:
         return True
-    names = ["france", "remote"] + [l["label"].lower() for l in criteria.get("locations", [])]
-    return any(n in location.lower() for n in names)
+    # Mots entiers : l'alias « uk » ne doit pas faire entrer « Milwaukee » ni « Dukes County ».
+    place = f" {re.sub(r'[^a-z0-9]+', ' ', norm(location))} "
+    return any(f" {re.sub(r'[^a-z0-9]+', ' ', n).strip()} " in place for n in _zone_names(criteria))
 
 
 def collect(criteria: dict, cfg: dict, known_urls: set, log, companies: list[dict] | None = None) -> list[dict]:
-    keywords = criteria.get("include_keywords", []) + criteria.get("titles", [])
+    from ..matching import in_domain  # import local : matching dépend du paquet sources
+
     out = []
     with httpx.Client(headers=HEADERS, timeout=25, follow_redirects=True) as client:
         for c in cfg.get("companies", []) if companies is None else companies:
@@ -187,7 +203,7 @@ def collect(criteria: dict, cfg: dict, known_urls: set, log, companies: list[dic
             early = set(criteria.get("contract_types", [])) <= EARLY_CAREER
             kept = [
                 j for j in jobs
-                if matches_any(j["title"], keywords) and _in_zone(j.get("location"), criteria)
+                if in_domain(j["title"], "", criteria) and _in_zone(j.get("location"), criteria)
                 and (not early or matches_any(j["title"] + " " + (j.get("contract") or ""), EARLY_CAREER_TITLE))
             ]
             retained = 0

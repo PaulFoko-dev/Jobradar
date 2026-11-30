@@ -27,9 +27,61 @@ STOP = {
 LEGAL = {"sa", "sas", "sasu", "sarl", "se", "group", "groupe", "france", "inc", "ltd", "gmbh", "the", "et", "and"}
 
 
+# Mots trop généraux pour signaler à eux seuls un domaine (« ingénieur », « analyste »…), et racines
+# ambiguës : « respon » (incident response) trouverait « responsable », « intell » l'intelligence artificielle.
+GENERIC_WORDS = {
+    "stagiaire", "internship", "ingenieur", "ingenieure", "engineer", "analyste", "analyst", "consultant",
+    "consultante", "technicien", "technicienne", "technician", "administrateur", "administratrice", "auditeur",
+    "auditrice", "support", "junior", "informatique", "information", "systeme", "systemes", "system", "systems",
+    "donnees", "gestion", "management", "projet", "operations", "specialist", "specialiste", "charge", "chargee",
+}
+AMBIGUOUS_STEMS = {"respon", "repons", "intell", "inform", "incide", "techni", "manage", "operat", "develo"}
+
+
+def _skill_terms(crit: dict) -> list[str]:
+    """« SIEM (Splunk, QRadar) » -> « SIEM », « Splunk », « QRadar » : les compétences visées sont un
+    vocabulaire du domaine aussi fiable que les mots-clés, et souvent plus précis."""
+    out = []
+    for skill in crit.get("skills") or []:
+        for part in re.split(r"[(),/;+]| et | and ", skill):
+            part = part.strip()
+            if 2 <= len(part) <= 40:
+                out.append(part)
+    return out
+
+
 def _domain_keywords(crit: dict) -> list[str]:
     titles = [strip_contract_words(t) for t in crit.get("titles", [])]
-    return list(dict.fromkeys(crit.get("include_keywords", []) + titles))
+    return list(dict.fromkeys(crit.get("include_keywords", []) + titles + _skill_terms(crit)))
+
+
+def _domain_stems(crit: dict) -> list[re.Pattern]:
+    """Racines des mots propres au domaine (« securi » : sécurité, sécurisation, security).
+
+    Tirées du domaine, des intitulés visés et des mots-clés d'un seul mot : une expression comme
+    « réponse à incident » n'a de sens qu'entière.
+    """
+    sources = [crit.get("domain") or ""] + list(crit.get("titles") or [])
+    sources += [k for k in crit.get("include_keywords") or [] if len(norm(k).split()) == 1]
+    stems = set()
+    for text in sources:
+        for word in norm(strip_contract_words(text)).split():
+            if len(word) >= 6 and word not in GENERIC_WORDS and word[:6] not in AMBIGUOUS_STEMS:
+                stems.add(word[:6])
+    return [re.compile(r"(?<![a-z0-9])" + re.escape(stem)) for stem in sorted(stems)]
+
+
+def in_domain(title: str, desc: str, crit: dict) -> bool:
+    domain = _domain_keywords(crit)
+    if not domain or matches_any(title, domain):
+        return True
+    in_desc = len(matched_keywords(desc, domain))
+    if in_desc >= 3:
+        return True
+    # Intitulé rédigé autrement que nos mots-clés (« Sécurisation des accès à privilège ») : une racine du
+    # domaine dans l'intitulé suffit si la description confirme, ou si l'intitulé en contient deux.
+    title_stems = sum(1 for p in _domain_stems(crit) if p.search(norm(title)))
+    return title_stems >= 2 or (title_stems == 1 and in_desc >= 1)
 
 
 def relevance(o: dict, crit: dict) -> str | None:
@@ -44,8 +96,7 @@ def relevance(o: dict, crit: dict) -> str | None:
             return "trop ancienne"
     except ValueError:
         pass
-    domain = _domain_keywords(crit)
-    if domain and not matches_any(title, domain) and len(matched_keywords(desc, domain)) < 3:
+    if not in_domain(title, desc, crit):
         return "hors domaine"
     if set(crit.get("contract_types", [])) <= EARLY_CAREER:
         if TITLE_EARLY.search(norm(f"{title} {o.get('contract') or ''}")) or DESC_EARLY.search(norm(desc)):
@@ -223,3 +274,60 @@ class DedupIndex:
         self._all.append((tokens, is_relay(o.get("company")), key, oid))
         for target in self._targets(o):
             self._by_target.setdefault(target, (key, oid))
+
+
+# ---------------------------------------------------------------- score d'une offre analysée
+
+CONTRACT_POINTS = {"exact": 25, "probable": 18, "autre": 0}
+# niveau d'études / durée / date de début : points si compatible, inconnu, incompatible
+TIMING_POINTS = {"education_fit": (6, 4, 0), "duration_fit": (7, 4, 0), "start_date_fit": (7, 4, 0)}
+TIMING_LABELS = {"education_fit": "niveau", "duration_fit": "durée", "start_date_fit": "début"}
+PROFILE_WEIGHT = 0.3
+_EXCLUDES_CLEARANCE = re.compile(r"habilitation|clearance|nationalit", re.I)
+
+
+def _excludes_clearance(crit: dict) -> bool:
+    text = " ".join(str(crit.get(k) or "") for k in ("summary", "conflicts", "exclude_keywords"))
+    return bool(_EXCLUDES_CLEARANCE.search(text))
+
+
+def final_score(a: dict, crit: dict, *, has_profile: bool) -> tuple[int, list[str], int]:
+    """Score 0-100 calculé à partir des jugements de l'IA, et son détail lisible.
+
+    L'IA ne note que ce qui demande de lire l'offre (proximité du métier, compatibilités) ; le barème et
+    les plafonds sont appliqués ici, identiques pour toutes les offres et tous les lots.
+    Barème : métier 40, contrat 25, niveau/durée/début 20, lieu 15 ; puis 30 % d'adéquation au profil.
+    Renvoie (score, détail, plafond) : le plafond s'applique encore après le bonus de récence.
+    """
+    domain = max(0, min(40, int(a.get("domain_score") or 0)))
+    contract = CONTRACT_POINTS.get(a.get("contract_fit"), 0)
+    timing, timing_notes = 0, []
+    for key, (ok, unknown, ko) in TIMING_POINTS.items():
+        fit = a.get(key)
+        timing += ok if fit == "compatible" else ko if fit == "incompatible" else unknown
+        if fit in ("incompatible", "inconnu"):
+            timing_notes.append(f"{TIMING_LABELS[key]} {fit}")
+    location = 15 if a.get("in_zone") else 4
+    total = domain + contract + timing + location
+    lines = [f"Métier : {domain}/40", f"Contrat : {contract}/25",
+             f"Niveau, durée, début : {timing}/20" + (f" ({', '.join(timing_notes)})" if timing_notes else ""),
+             f"Lieu : {location}/15"]
+
+    caps = []
+    if domain < 15:
+        caps.append((25, "autre métier"))
+    if a.get("contract_fit") == "autre":
+        caps.append((30, "autre type de contrat"))
+    if a.get("clearance_required") and _excludes_clearance(crit):
+        caps.append((30, "habilitation ou nationalité exigée"))
+    if a.get("start_date_fit") == "incompatible" or a.get("duration_fit") == "incompatible":
+        caps.append((75, "date de début ou durée incompatible"))
+    if has_profile:
+        fit = max(0, min(100, int(a.get("profile_fit") or 0)))
+        total = round(total * (1 - PROFILE_WEIGHT) + fit * PROFILE_WEIGHT)
+        lines.append(f"Adéquation à ton profil : {fit}/100 (compte pour {round(PROFILE_WEIGHT * 100)} %)")
+    limit = 100
+    if caps:
+        limit, why = min(caps)
+        lines.append(f"Plafond {limit} : {why}")
+    return max(0, min(limit, total)), lines, limit

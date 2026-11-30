@@ -255,7 +255,7 @@ def test_chaine_complete_jusqu_a_l_envoi_assiste_sans_relecture(search_id, make_
     application_flow.save_preferences(mode="manual", include_letter=True, review_policy="always")
     job = _auto_job(search_id, make_offer)
     assert (job["status"], job["step"], chain.get("attempt_recorded")) == ("done", "queued_for_submission", True)
-    assert chain["prepare"][0][1] == {"kinds": ["cv", "lettre"]}
+    assert chain["prepare"][0][1] == {"kinds": ["cv", "lettre"], "mobility": False}
     assert chain["ready"] == [11, 12]
     ((application_id, kwargs),) = chain["start"]
     assert kwargs == {"mode": "assisted", "cv_document_id": 11, "letter_document_id": 12, "review_policy": "never"}
@@ -402,6 +402,7 @@ def test_offre_retiree_ignoree_avant_toute_redaction(monkeypatch) -> None:
     monkeypatch.setattr(preparation.application_flow, "already_applied_elsewhere", lambda *_a: None)
     monkeypatch.setattr(preparation.db, "set_archive_fields", lambda app_id, fields: archived.append(fields))
     monkeypatch.setattr(preparation.db, "update_preparation_job", lambda job_id, **fields: updates.append(fields))
+    monkeypatch.setattr(preparation.db, "get_preparation_job", lambda job_id: {"id": job_id, "stopped_at_utc": None})
     monkeypatch.setattr(preparation.tailoring, "prepare", lambda *a, **k: pytest.fail("rédaction inutile"))
     monkeypatch.setattr(preparation, "_notify", lambda *a: pytest.fail("aucune notification attendue"))
 
@@ -409,3 +410,20 @@ def test_offre_retiree_ignoree_avant_toute_redaction(monkeypatch) -> None:
 
     assert updates == [{"status": "done", "step": "offer_removed"}]
     assert archived[0]["offer_online"] == 0
+
+
+def test_queue_picks_up_jobs_created_by_another_process_without_a_wake(data_dir, monkeypatch):
+    """L'actualisation quotidienne (`cli refresh`) crée les préparations dans un autre processus : sans signal,
+    le fil du serveur doit quand même les trouver par son passage régulier."""
+    import threading as _threading
+
+    monkeypatch.setattr(preparation, "POLL_INTERVAL_S", 0.05)
+    handled = _threading.Event()
+    queue = preparation.PreparationQueue(handler=lambda job: handled.set())
+    queue._thread.start()  # démarrage sans le réveil initial de start()
+    try:
+        application = db.create_application({"title": "Stage SOC", "company": "Acme"})
+        db.create_preparation_job(application["id"], origin="auto", params={})  # aucun wake()
+        assert handled.wait(3)
+    finally:
+        queue.stop()

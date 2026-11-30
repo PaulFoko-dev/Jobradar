@@ -102,3 +102,10 @@ def test_old_robot_removals_are_backfilled_and_their_stuck_attempts_closed(clien
     assert _online(offer_id) == 0 and db.get_application(application["id"])["offer_online"] in (0, False)
     assert db.get_application_attempt(attempt["id"])["status"] == "cancelled"
     assert application_flow.backfill_removed_offers() == 0
+
+
+def test_out_of_zone_offer_only_goes_to_the_robot_when_chosen_explicitly() -> None:
+    offer = {"app_id": None, "status": "new", "in_zone": False, "online": 1}
+    assert not preparation._safe_offer(offer)  # jamais prise d'office par l'auto-candidature
+    assert preparation._safe_offer(offer, out_of_zone_allowed=True)  # bouton robot : demande explicite
+    assert not preparation._safe_offer(offer | {"status": "ignored"}, out_of_zone_allowed=True)

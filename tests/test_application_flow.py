@@ -29,7 +29,7 @@ def _ready_document(application_id: int, kind: str = "cv", version: int = 1) -> 
 
 def test_migration_13_creates_application_attempts_and_review_policy(data_dir) -> None:
     with db.connect() as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == LATEST_SCHEMA_VERSION == 17
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == LATEST_SCHEMA_VERSION == 20
         columns = {row["name"] for row in connection.execute("PRAGMA table_info(application_attempts)")}
     assert {"application_id", "mode", "status", "cv_document_id", "letter_document_id",
             "target_url", "provider", "answers_json", "intervention_json", "submitted_at_utc",
@@ -366,3 +366,32 @@ def test_a_second_announcement_leading_to_an_already_sent_form_is_blocked(client
                                                     "url": url + "?utm_source=indeed"}).json()
     assert application_flow.same_target_sent(second["id"], url + "/")["id"] == first["id"]
     assert application_flow.same_target_sent(first["id"], url) is None
+
+
+def test_l_ia_propose_une_reponse_a_une_question_ouverte_sans_l_enregistrer(data_dir, monkeypatch) -> None:
+    from jobradar import application_adapters
+    application = db.create_application({"title": "Stage", "company": "Acme",
+                                         "url": "https://www.jobteaser.com/fr/job-offers/1"})
+    document = _ready_document(application["id"])
+    attempt = db.create_application_attempt(
+        application["id"], mode="assisted", status="queued", cv_document_id=document["id"],
+        letter_document_id=None, target_url=application["url"], provider="generic",
+    )
+    db.claim_next_application_attempt()
+    question = {"selector": '[name="message"]', "label": "Expliquez en quoi votre candidature est idéale.",
+                "kind": "missing_required", "input_kind": "textarea", "options": [], "maxlength": 1000}
+    sensitive = {"selector": '[name="handicap"]', "label": "RQTH", "kind": "sensitive",
+                 "input_kind": "text", "options": []}
+    db.transition_application_attempt(attempt["id"], expected={"running"}, status="needs_user",
+                                      intervention={"kind": "missing_fields", "fields": [question, sensitive]})
+    calls = []
+    monkeypatch.setattr(application_adapters, "motivation_message",
+                        lambda *args: calls.append(args) or "Réponse rédigée.")
+
+    suggestion = application_flow.suggest_answer(attempt["id"], question["selector"])
+
+    assert suggestion == {"selector": question["selector"], "value": "Réponse rédigée."}
+    assert calls[0][4] == 1000 and calls[0][5] == question["label"]
+    assert db.get_application_attempt(attempt["id"])["status"] == "needs_user"
+    with pytest.raises(ValueError, match="non sensibles"):
+        application_flow.suggest_answer(attempt["id"], sensitive["selector"])

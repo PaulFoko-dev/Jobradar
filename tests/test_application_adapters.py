@@ -481,3 +481,89 @@ def test_motivation_facultative_impossible_ne_bloque_pas_l_envoi(monkeypatch) ->
 def test_le_poste_vise_n_est_jamais_pris_pour_le_poste_actuel(summary) -> None:
     from jobradar.application_adapters import current_position
     assert current_position({"summary": summary}) is None
+
+
+def test_french_nom_is_the_family_name_and_the_site_file_list_gets_this_offers_cv() -> None:
+    from jobradar.application_adapters import Field, fill_plan
+
+    fields = [Field("#p", "firstname", "Prénom Votre prénom", "text", True),
+              Field("#n", "name", "Nom Votre nom", "text", True),
+              Field("#cv", "JweHashResume", "CV", "select", True,
+                    ("Paul_FOKO_CV_Almond.pdf", "Paul_FOKO_CV_CHANEL.pdf", "CV_ancien.pdf"))]
+    candidate = {"identity": {"full_name": "Paul FOKO"},
+                 "standard_answers": {"cv": {"question": "CV", "answer": "Paul_FOKO_CV_Almond.pdf"}}}
+    plan = fill_plan(fields, candidate, {"cv": "/tmp/x/Paul_FOKO_CV_CHANEL.pdf"})
+    values = {item["selector"]: item["value"] for item in plan["values"]}
+    assert values == {"#p": "Paul", "#n": "FOKO", "#cv": "Paul_FOKO_CV_CHANEL.pdf"}
+
+
+def test_hellowork_javascript_redirect_beats_the_header_link_that_only_scrolls() -> None:
+    from jobradar.application_adapters import find_apply_link
+
+    html = """<a href="" data-cy="applyButtonHeader">Postuler sur le site du recruteur</a>
+    <form action="/fr-fr/offres/postapplybuttonformframeview" method="post">
+      <button data-action="click->redirect#openInNewTab" data-cy="applyButton" type="submit"
+        data-redirect-external-url-value="/fr-fr/emplois/redirectionexterne.html?offerId=83361529">
+        <span>Postuler sur le site du recruteur</span></button></form>"""
+    assert find_apply_link(html) == "/fr-fr/emplois/redirectionexterne.html?offerId=83361529"
+
+
+def test_question_jobteaser_classee_motivation() -> None:
+    from jobradar.application_adapters import classify_text_field
+    question = "Expliquez en quoi votre candidature est idéale pour ce poste."
+    assert classify_text_field("textarea", "message", question) == "motivation"
+    assert classify_text_field("textarea", "message", "Message") == "motivation"
+    assert classify_text_field("text", "city", "Ville") == "factual"
+
+
+def test_question_precise_recoit_une_reponse_redigee_pour_elle(monkeypatch) -> None:
+    from jobradar.application_adapters import ai_plan
+    question = "Expliquez en quoi votre candidature est idéale pour ce poste."
+    prompts = []
+    answer = ("Mon projet MatrixRecon chez Acme correspond au poste de Conception sécurisée. "
+              "J'y ai automatisé l'analyse de vulnérabilités en Python. "
+              "Je souhaite mettre cette rigueur au service d'Acme.")
+
+    def fake(prompt, _schema, _task):
+        prompts.append(prompt)
+        return {"message": answer, "claims": [{"claim": "projet", "profile_source": "MatrixRecon"}]}
+
+    monkeypatch.setattr(ai, "ask_ai", fake)
+    field = {"selector": "#m", "label": question, "classification": "motivation", "input_kind": "textarea",
+             "maxlength": 1000, "kind": "missing_required"}
+    offer = {"company": "Acme", "title": "Conception sécurisée"}
+    paragraphs = ["Élève ingénieur en cybersécurité, je souhaite rejoindre Acme pour ce poste. " * 3]
+    result = ai_plan({"values": [], "ready": False, "interventions": [field]},
+                     {"projects": [{"name": "MatrixRecon"}]}, offer, "", "fr", {"letter_paragraphs": paragraphs})
+    assert len(prompts) == 1 and "form_question" in prompts[0] and "idéale pour ce poste" in prompts[0]
+    assert result["values"][0]["value"] == answer and result["values"][0]["source"] == "ia:reponse_question"
+    assert result["ready"]
+
+
+def test_source_citee_avec_contexte_ou_apostrophe_typographique_reste_fondee() -> None:
+    from jobradar.application_adapters import _fold, _grounded
+    facts = {_fold("Développement et sécurisation d’une application de gestion"), _fold("TLS")}
+    assert _grounded("Développement et sécurisation d'une application de gestion", facts)
+    assert _grounded("Projet X – bullet : « sécurisation d’une application »", facts)
+    assert _grounded("TLS", facts)
+    assert not _grounded("Certification OSCP", facts)
+    assert not _grounded("Projet : « Kubernetes en production »", facts)
+
+
+def test_intitule_sans_mention_h_f() -> None:
+    from jobradar.application_adapters import plain_title
+    assert plain_title("Conception sécurisée d’un service de cybersécurité H/F") == \
+        "Conception sécurisée d’un service de cybersécurité"
+    assert plain_title("Stage SOC (F/H)") == "Stage SOC"
+    assert plain_title("Pentester - M/F/X") == "Pentester"
+    assert plain_title("Stage HF") == "Stage HF"
+
+
+@pytest.mark.parametrize("label,expected", [
+    ("Nom", True), ("Nom Votre nom", True), ("Nom de famille *", True), ("Last name", True),
+    ("Nom du tuteur", False), ("Nom de l'établissement", False), ("Nom du diplôme", False),
+    ("Nom du contact d'urgence", False), ("Nom du référent", False), ("Prénom", False),
+])
+def test_only_a_bare_nom_label_asks_for_the_candidate_last_name(label, expected) -> None:
+    from jobradar.application_adapters import is_bare_last_name_label
+    assert is_bare_last_name_label(label) is expected

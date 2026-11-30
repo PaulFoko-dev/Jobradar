@@ -446,6 +446,29 @@ def _offer_online(conn: sqlite3.Connection) -> None:
                     WHERE id IN (SELECT offer_id FROM applications WHERE offer_online = 0 AND offer_id IS NOT NULL)""")
 
 
+def _application_queue_rotation(conn: sqlite3.Connection) -> None:
+    """Une candidature qui attend une étape humaine (connexion, captcha) repasse en fin de file sans bloquer.
+
+    ``queued_at_utc`` : position dans la file (à défaut, la date de création) ; ``not_before_utc`` : instant
+    avant lequel le robot ne la reprend pas, pour ne pas revérifier l'onglet en boucle.
+    """
+    _add_column(conn, "application_attempts", "queued_at_utc", "TEXT")
+    _add_column(conn, "application_attempts", "not_before_utc", "TEXT")
+
+
+def _run_owner(conn: sqlite3.Connection) -> None:
+    """Processus qui exécute une recherche : au démarrage, seules les exécutions dont le processus a disparu
+    sont closes comme interrompues (l'actualisation quotidienne tourne dans un autre processus que le serveur)."""
+    _add_column(conn, "runs", "pid", "INTEGER")
+
+
+def _auto_apply_control(conn: sqlite3.Connection) -> None:
+    """Auto-candidature pilotée par l'utilisateur : une candidature arrêtée n'est plus jamais reprise par le robot,
+    une candidature archivée disparaît de la page (elle reste dans le suivi)."""
+    _add_column(conn, "preparation_jobs", "stopped_at_utc", "TEXT")
+    _add_column(conn, "preparation_jobs", "archived_at_utc", "TEXT")
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     (1, _create_initial_schema),
     (2, _add_logo_columns),
@@ -464,6 +487,9 @@ MIGRATIONS: tuple[Migration, ...] = (
     (15, _application_submit_guard),
     (16, _preparation_jobs),
     (17, _offer_online),
+    (18, _application_queue_rotation),
+    (19, _run_owner),
+    (20, _auto_apply_control),
 )
 LATEST_SCHEMA_VERSION = MIGRATIONS[-1][0]
 

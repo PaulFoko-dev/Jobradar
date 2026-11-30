@@ -345,6 +345,7 @@ function openEditor(search = null) {
   state.editing = { id: search?.id ?? null, criteria: search ? structuredClone(search.criteria) : null };
   $("#editorTitle").textContent = search ? `Modifier « ${search.name} »` : "Nouvelle recherche";
   fillForm(search?.form, search?.prompt, search?.frequency);
+  fillEditorAutoApply(search?.auto_apply);
   if (search) renderCriteria(search.name);
   else $("#criteriaPanel").hidden = true;
   showView("viewEditor");
@@ -445,6 +446,9 @@ async function saveAndRun() {
     toast("Il faut au moins une requête et une zone géographique.");
     return;
   }
+  let autoApply;
+  try { autoApply = editorAutoApplyChange(); } catch (e) { toast(e.message, 5000); return; }
+  if (autoApply === false) return;  // activation refusée à la confirmation : rien n'est enregistré
   const body = {
     name: $("#cName").value.trim() || ed.criteria.name || "Ma recherche",
     form: readForm(),
@@ -456,12 +460,35 @@ async function saveAndRun() {
     const { id } = ed.id
       ? await api(`/api/searches/${ed.id}`, { method: "PUT", body })
       : await api("/api/searches", { method: "POST", body });
-    await api(`/api/searches/${id}/run`, { method: "POST" });
-    toast("Recherche lancée : les robots parcourent les sites…");
-    await openResults(id);
+    if (autoApply) {
+      // Avant le lancement : les offres trouvées par cette première exécution seront déjà prises en charge.
+      try {
+        await api(`/api/searches/${id}/auto-apply`, { method: "PUT", body: autoApply });
+        state.editing.autoApply = autoApply;
+      } catch (e) { toast(`Recherche enregistrée, mais auto-candidature non modifiée : ${e.message}`, 6000); }
+    }
+    await launchSearch(id, autoApply?.enabled
+      ? "Recherche lancée avec l'auto-candidature : les robots parcourent les sites…"
+      : "Recherche lancée : les robots parcourent les sites…");
   } catch (e) {
     toast(e.message, 5000);
   }
+}
+
+// Lance une recherche puis affiche sa page, qu'elle démarre tout de suite ou attende son tour.
+// La recherche est déjà enregistrée : même si le lancement échoue, on ouvre sa page plutôt que
+// de laisser l'éditeur à l'écran (un nouveau clic créerait un doublon).
+async function launchSearch(id, startedMsg = "Actualisation lancée") {
+  try {
+    const r = await api(`/api/searches/${id}/run`, { method: "POST" });
+    toast(r.queued
+      ? `Une recherche est déjà en cours : celle-ci est ajoutée à la file d'attente (position ${r.position}). Elle démarrera automatiquement.`
+      : startedMsg, r.queued ? 6000 : undefined);
+  } catch (e) {
+    toast(e.message, 5000);
+  }
+  if (state.currentId === id && !$("#viewResults").hidden) setTimeout(pollStatus, 500);
+  else await openResults(id);
 }
 
 // ------------------------------------------------------------------ résultats
@@ -493,6 +520,7 @@ const AA_STEPS = {
 };
 
 function autoApplyStepLabel(job) {
+  if (job.stopped) return job.status === "running" ? "arrêt demandé" : "arrêtée par toi";
   if (job.status === "failed") return "arrêtée";
   if (job.status === "queued") return AA_STEPS.queued;
   return AA_STEPS[job.step] || (job.status === "done" ? "terminée" : "en cours");
@@ -502,6 +530,11 @@ function autoApplyResult(job) {
   const attempt = job.attempt;
   const reason = attempt?.intervention?.message || job.error || "";
   if (job.sent_by_hand) return "Envoyée par toi ✓ (marquée dans le suivi)";
+  if (job.stopped && attempt?.status !== "submitted") {
+    return job.status === "running"
+      ? "Arrêt demandé : le robot termine l'étape en cours puis s'arrête, rien ne sera envoyé."
+      : "Arrêtée par toi : le robot n'y touche plus. Tu peux toujours postuler toi-même depuis le suivi.";
+  }
   if (!attempt) {
     if (job.status === "failed") return `Préparation arrêtée : ${reason}`;
     if (job.status === "queued") return "En attente de démarrage…";
@@ -518,6 +551,9 @@ function autoApplyResult(job) {
   if (attempt.status === "running" && waiting) {
     return `⏳ À toi de jouer : ${waiting.message} (jusqu'à ${new Date(waiting.until).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" })})`;
   }
+  if (attempt.status === "queued" && attempt.intervention?.kind === "waiting_user" && attempt.intervention?.deferred) {
+    return `⏳ À toi de jouer : ${attempt.intervention.message || "termine l'étape dans le navigateur"} (mise de côté : le robot traite les offres suivantes et y revient tout seul)`;
+  }
   if (["queued", "running"].includes(attempt.status)) return "En cours…";
   if (attempt.status === "manual_open") return "À finir toi-même : envoi manuel ouvert";
   return reason || attempt.status;
@@ -525,7 +561,9 @@ function autoApplyResult(job) {
 
 function autoApplyGroup(job) {
   const attempt = job.attempt;
+  if (job.archived) return "archived";
   if (attempt?.status === "submitted" || job.sent_by_hand) return "sent";
+  if (job.stopped) return "stopped";
   if (["queued", "running"].includes(job.status) || ["queued", "running"].includes(attempt?.status)) return "running";
   return "todo";
 }
@@ -543,7 +581,11 @@ function autoApplyItem(job) {
     ${job.resumable && attempt ? `<button class="link" type="button" data-aa-retry="${attempt.id}">${attempt.intervention?.kind === "waiting_user" ? "J'ai terminé, reprendre" : "Reprendre"}</button>` : ""}
     ${job.proofs?.["avant-envoi.png"] ? `<a class="link" target="_blank" rel="noopener" href="${esc(job.proofs["avant-envoi.png"])}">Voir la capture</a>` : ""}
     ${job.proofs?.["confirmation.png"] ? `<a class="link" target="_blank" rel="noopener" href="${esc(job.proofs["confirmation.png"])}">Confirmation</a>` : ""}
-    ${job.proofs?.["journal.md"] ? `<a class="link" target="_blank" rel="noopener" href="${esc(job.proofs["journal.md"])}">Journal</a>` : ""}</li>`;
+    ${job.proofs?.["journal.md"] ? `<a class="link" target="_blank" rel="noopener" href="${esc(job.proofs["journal.md"])}">Journal</a>` : ""}
+    ${job.stoppable ? `<button class="link danger" type="button" data-aa-stop="${esc(job.id)}">Arrêter</button>` : ""}
+    ${job.archived
+      ? `<button class="link" type="button" data-aa-unarchive="${esc(job.id)}">Désarchiver</button>`
+      : `<button class="link" type="button" data-aa-archive="${esc(job.id)}">Archiver</button>`}</li>`;
 }
 
 function autoApplyActive(recent) {
@@ -637,8 +679,9 @@ function renderAutoApplyPage(info) {
 function renderAutoApplyList() {
   const filter = chipValues($("#aaFilter"))[0] || "all";
   const query = normalizedAutoApplyText($("#aaQuery").value.trim());
+  // Les archivées ne s'affichent que sous leur propre filtre.
   const recent = (state.autoApplyInfo?.recent || []).filter(job =>
-    (filter === "all" || autoApplyGroup(job) === filter) && matchesAutoApplyQuery(job, query));
+    (filter === "all" ? !job.archived : autoApplyGroup(job) === filter) && matchesAutoApplyQuery(job, query));
   $("#aaRecent").innerHTML = recent.map(autoApplyItem).join("");
   $("#aaEmpty").hidden = recent.length > 0;
   $("#aaEmpty").textContent = query
@@ -663,6 +706,38 @@ function renderAutoApplyList() {
     } catch (e) { toast(e.message, 5000); }
     await loadAutoApplyPage();
   }));
+  $$("[data-aa-stop]", $("#aaRecent")).forEach(button => (button.onclick = () => controlAutoApply(button, "stop")));
+  $$("[data-aa-archive]", $("#aaRecent")).forEach(button => (button.onclick = () => controlAutoApply(button, "archive")));
+  $$("[data-aa-unarchive]", $("#aaRecent")).forEach(button => (button.onclick = () => controlAutoApply(button, "unarchive")));
+}
+
+const AA_CONTROL = {
+  stop: { data: "aaStop", busy: "Arrêt…", done: "Candidature arrêtée : le robot n'y touchera plus" },
+  archive: { data: "aaArchive", busy: "Archivage…", done: "Candidature archivée (filtre « Archivées » pour la retrouver)" },
+  unarchive: { data: "aaUnarchive", busy: "…", done: "Candidature de nouveau affichée" },
+};
+
+function confirmAutoApplyControl(action, job) {
+  if (action === "stop") {
+    return confirm("Arrêter cette candidature automatique ?\n\nLe robot n'y touchera plus et ne l'enverra pas ; "
+      + "« Tout reprendre » l'ignorera aussi. Si le formulaire est en cours de remplissage, le robot s'arrête au plus tard "
+      + "juste avant le clic d'envoi. Tu pourras toujours postuler toi-même depuis le suivi.");
+  }
+  if (action === "archive" && job?.stoppable) {
+    return confirm("Cette candidature n'est pas terminée : l'archiver l'arrête aussi (le robot ne l'enverra pas). Continuer ?");
+  }
+  return true;
+}
+
+async function controlAutoApply(button, action) {
+  const id = Number(button.dataset[AA_CONTROL[action].data]);
+  const job = (state.autoApplyInfo?.recent || []).find(item => item.id === id);
+  if (!confirmAutoApplyControl(action, job)) return;
+  try {
+    await busy(button, AA_CONTROL[action].busy, () => api(`/api/auto-apply/jobs/${id}/${action}`, { method: "POST" }));
+    toast(AA_CONTROL[action].done);
+  } catch (e) { toast(e.message, 6000); }
+  await loadAutoApplyPage();
 }
 
 async function openAutoApplyLog(jobId) {
@@ -706,13 +781,54 @@ async function retryAllAutoApply(button) {
   await loadAutoApplyPage();
 }
 
-async function saveAutoApply(searchId, row, enabled, button) {
-  const minScore = Number($("[data-aa-min]", row).value), dailyLimit = Number($("[data-aa-limit]", row).value);
+function confirmAutoApply(minScore, dailyLimit) {
+  return confirm(`Activer l'auto-candidature pour cette recherche ?\n\nPour chaque offre notée ${minScore} ou plus (au plus ${dailyLimit} par jour), JobRadar va préparer CV et lettre puis envoyer la candidature automatiquement, sans relecture de ta part. Les offres Indeed et LinkedIn auront seulement leurs documents préparés.`);
+}
+
+function autoApplyValues(minScore, dailyLimit) {
   if (!Number.isInteger(minScore) || minScore < 0 || minScore > 100) throw new Error("Le score minimal doit être un entier entre 0 et 100.");
   if (!Number.isInteger(dailyLimit) || dailyLimit < 1 || dailyLimit > 50) throw new Error("Le plafond quotidien doit être un entier entre 1 et 50.");
-  if (enabled && !confirm(`Activer l'auto-candidature pour cette recherche ?\n\nPour chaque offre notée ${minScore} ou plus (au plus ${dailyLimit} par jour), JobRadar va préparer CV et lettre puis envoyer la candidature automatiquement, sans relecture de ta part. Les offres Indeed et LinkedIn auront seulement leurs documents préparés.`)) {
-    return false;
-  }
+  return { min_score: minScore, daily_limit: dailyLimit };
+}
+
+// ---- auto-candidature dans l'éditeur de recherche (désactivée par défaut pour une nouvelle recherche)
+
+const EDITOR_AA_DEFAULT = { enabled: false, min_score: 80, daily_limit: 10 };
+
+function fillEditorAutoApply(settings) {
+  const s = settings || EDITOR_AA_DEFAULT;
+  state.editing.autoApply = { ...s };  // réglages enregistrés, pour savoir ce qui change
+  $("#cAaEnabled").checked = !!s.enabled;
+  $("#cAaMin").value = s.min_score;
+  $("#cAaLimit").value = s.daily_limit;
+  renderEditorAutoApplyHint();
+}
+
+function renderEditorAutoApplyHint() {
+  const on = $("#cAaEnabled").checked;
+  $("#cAutoApply").classList.toggle("on", on);
+  $("#cAaHint").textContent = on
+    ? `Active : CV et lettre préparés puis envoyés sans relecture pour les offres notées ${$("#cAaMin").value} ou plus, au plus ${$("#cAaLimit").value} par jour.`
+    : "Désactivée : rien n'est préparé ni envoyé sans toi. Tu pourras l'activer plus tard.";
+}
+["#cAaEnabled", "#cAaMin", "#cAaLimit"].forEach(sel => $(sel).addEventListener("input", renderEditorAutoApplyHint));
+
+// Réglages voulus dans l'éditeur, ou null s'ils ne changent rien (confirmation demandée avant d'activer).
+function editorAutoApplyChange() {
+  const wanted = { enabled: $("#cAaEnabled").checked,
+                   ...autoApplyValues(Number($("#cAaMin").value), Number($("#cAaLimit").value)) };
+  const saved = state.editing.autoApply || EDITOR_AA_DEFAULT;
+  const same = wanted.enabled === !!saved.enabled && (!wanted.enabled
+    || (wanted.min_score === saved.min_score && wanted.daily_limit === saved.daily_limit));
+  if (same) return null;
+  if (wanted.enabled && !confirmAutoApply(wanted.min_score, wanted.daily_limit)) return false;
+  return wanted;
+}
+
+async function saveAutoApply(searchId, row, enabled, button) {
+  const minScore = Number($("[data-aa-min]", row).value), dailyLimit = Number($("[data-aa-limit]", row).value);
+  autoApplyValues(minScore, dailyLimit);
+  if (enabled && !confirmAutoApply(minScore, dailyLimit)) return false;
   const run = () => api(`/api/searches/${searchId}/auto-apply`, {
     method: "PUT", body: { enabled, min_score: minScore, daily_limit: dailyLimit },
   });
@@ -861,15 +977,22 @@ function contractBadge(o) {
 function autoQueueButton(o) {
   if (o.auto_apply_at_utc) return `<button class="icon-btn on" type="button" disabled title="Déjà dans la file automatique" aria-label="Dans la file automatique">🤖</button>`;
   if (o.app_id) return "";
-  const blocked = o.status === "ignored" || o.deadline?.state === "expiree" || o.in_zone === false || o.online === 0
+  // Hors zone : jamais prise d'office par le robot, mais possible sur demande explicite (mention de mobilité au CV).
+  const blocked = o.status === "ignored" || o.deadline?.state === "expiree" || o.online === 0
     || o.company_rule === "excluded" || o.already_applied || o.nationality_required;
+  const title = blocked ? "Cette offre n’est pas éligible à l’auto-candidature"
+    : o.in_zone === false ? "Offre hors zone : la confier quand même au robot, avec ta mobilité indiquée sur le CV"
+    : "Ajouter à la file de candidature automatique";
   return `<button class="icon-btn" type="button" data-auto-queue="${o.id}" ${blocked ? "disabled" : ""}
-    title="${blocked ? "Cette offre n’est pas éligible à l’auto-candidature" : "Ajouter à la file de candidature automatique"}"
+    title="${title}"
     aria-label="Ajouter à la file de candidature automatique">🤖<small>+</small></button>`;
 }
 
 async function queueOfferForAutoApply(o, button) {
-  if (!confirm(`Ajouter cette offre à la file automatique ?\n\n${o.title}\n${o.company || ""}\n\nLe robot préparera les documents puis candidatera sans relecture, dans la limite du plafond quotidien.`)) return;
+  const away = o.in_zone === false
+    ? `\n\nOffre hors de ta zone (${o.location || "lieu non précisé"}) : le CV indiquera ta mobilité vers le lieu du poste.`
+    : "";
+  if (!confirm(`Ajouter cette offre à la file automatique ?\n\n${o.title}\n${o.company || ""}${away}\n\nLe robot préparera les documents puis candidatera sans relecture, dans la limite du plafond quotidien.`)) return;
   try {
     const result = await busy(button, "…", () => api(`/api/offers/${o.id}/auto-apply`, { method: "POST" }));
     o.auto_apply_at_utc = new Date().toISOString();
@@ -1072,8 +1195,12 @@ function openModal(id) {
         ${fact("Niveau", a.education_level)}${fact("Lieu", a.city)}${fact("Télétravail", a.remote)}
       </div>
       <div class="m-section full"><h3>Pourquoi ce score</h3>
+        ${a.score_breakdown?.length ? `<div class="tags score-breakdown">${a.score_breakdown.map(x => `<span class="tag">${esc(x)}</span>`).join("")}</div>` : ""}
         <div class="reasons"><div class="pos">${list(a.match_reasons)}</div><div class="neg">${list(a.mismatch_reasons)}</div></div>
       </div>
+      ${a.missing_skills?.length ? `<div class="m-section full"><h3>Compétences à renforcer</h3>
+        <p class="muted small" style="margin:0 0 6px">Demandées par l'offre, absentes de ton profil : à acquérir, ou à ajouter au profil si tu les as déjà.</p>
+        <div class="tags">${a.missing_skills.map(k => `<span class="tag">${esc(k)}</span>`).join("")}</div></div>` : ""}
       <div class="m-section full"><h3>En bref</h3><p style="margin:0">${esc(a.summary)}</p></div>
       <div class="m-section"><h3>Missions</h3>${list(a.missions)}</div>
       <div class="m-section"><h3>Profil recherché</h3>${list(a.profile)}</div>
@@ -3053,21 +3180,34 @@ async function pollStatus() {
   let st;
   try { st = await api("/api/status"); } catch { return; }
   const mine = st.search_id === state.currentId;
+  const queuePos = (st.queue || []).indexOf(state.currentId) + 1; // 0 : pas en file
   const box = $("#progress");
-  box.hidden = !(mine && (st.running || st.phase === "error"));
-  $("#runBtn").disabled = st.running;
-  if (mine) {
+  box.hidden = !(queuePos || (mine && (st.running || st.phase === "error")));
+  $("#runBtn").disabled = !!queuePos || (mine && st.running);
+  $("#runBtn").textContent = queuePos ? "⏳ En file d'attente" : "↻ Actualiser maintenant";
+  if (queuePos) {
+    const current = state.searches.find(s => s.id === st.search_id);
+    $("#progressMsg").textContent = `En file d'attente (position ${queuePos}) : démarrera automatiquement après `
+      + (current ? `« ${current.name} »` : "la recherche en cours") + ".";
+    $("#progressBar").style.width = "0%";
+    $("#progressLog").textContent = "";
+  } else if (mine) {
     $("#progressMsg").textContent = st.phase === "error" ? `Erreur : ${st.message}` : st.message;
     $("#progressBar").style.width = `${Math.round(st.progress * 100)}%`;
     $("#progressLog").textContent = st.log.join("\n");
   }
-  if (st.running) {
-    if (mine && st.phase === "score") loadOffers(); // les cartes apparaissent au fil de l'analyse
+  const mineRunning = mine && st.running;
+  if (state.watchingId != null && state.watchingId === state.currentId && !mineRunning) {
+    // la recherche affichée vient de finir, même si d'autres attendent encore leur tour
+    await loadOffers(); loadSearches(); loadAutoApply(); toast("Recherche terminée");
+  }
+  state.watchingId = mineRunning ? state.currentId : null;
+  if (st.running || st.busy) {
+    if (mineRunning && st.phase === "score") loadOffers(); // les cartes apparaissent au fil de l'analyse
     state.pollTimer = setTimeout(pollStatus, 2000);
     state.wasRunning = true;
   } else if (state.wasRunning) {
     state.wasRunning = false;
-    if (mine) { await loadOffers(); loadSearches(); loadAutoApply(); toast("Recherche terminée"); }
     loadNotifs(); // de nouvelles alertes ont pu être créées par l'actualisation
   }
 }
@@ -3082,13 +3222,23 @@ $("#analyzeBtn").onclick = analyze;
 $("#reanalyzeBtn").onclick = analyze;
 $("#saveRunBtn").onclick = saveAndRun;
 $("#editBtn").onclick = () => openEditor(state.searches.find(s => s.id === state.currentId));
-$("#runBtn").onclick = async () => {
-  try {
-    await api(`/api/searches/${state.currentId}/run`, { method: "POST" });
-    toast("Actualisation lancée");
-    setTimeout(pollStatus, 500);
-  } catch (e) { toast(e.message, 5000); }
+$("#deleteSearchBtn").onclick = async () => {
+  const search = state.searches.find(s => s.id === state.currentId);
+  if (!search) return;
+  const ok = await askConfirm({
+    title: `Supprimer la recherche « ${search.name} » ?`,
+    text: "Ses offres et son historique d'exécution seront supprimés. Les candidatures déjà suivies sont conservées.",
+    ok: "Supprimer", danger: true,
+  });
+  if (!ok) return;
+  try { await api(`/api/searches/${search.id}`, { method: "DELETE" }); } catch (e) { toast(e.message, 5000); return; }
+  stopPolling();
+  state.currentId = null;
+  await loadSearches();
+  showView("viewWelcome");
+  toast("Recherche supprimée");
 };
+$("#runBtn").onclick = () => launchSearch(state.currentId);
 $("#logToggle").onclick = () => ($("#progressLog").hidden = !$("#progressLog").hidden);
 $("#autoApplyNav").onclick = openAutoApply;
 $("#aaManage").onclick = openAutoApply;

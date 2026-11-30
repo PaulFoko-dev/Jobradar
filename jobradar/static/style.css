@@ -216,6 +216,7 @@ a.btn { text-decoration: none; display: inline-block; }
   border-radius: 99px; padding: 3px 10px; font-size: 12.5px; font-weight: 500;
 }
 .tags.neg .tag { background: color-mix(in srgb, var(--low) 14%, transparent); color: var(--low); }
+.score-breakdown { margin-bottom: 10px; }
 .tag button { border: 0; background: none; color: inherit; padding: 0 0 0 2px; opacity: .6; font-size: 14px; line-height: 1; }
 .tag button:hover { opacity: 1; }
 .tag-input { width: 150px; padding: 3px 10px; border-radius: 99px; font-size: 12.5px; border-style: dashed; }
@@ -227,6 +228,10 @@ a.btn { text-decoration: none; display: inline-block; }
 .kv dt, .kv .k { color: var(--muted); }
 .kv input { padding: 4px 8px; }
 .crit-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 20px; }
+.crit-auto { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 20px;
+  margin-top: 20px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius); }
+.crit-auto.on { border-color: color-mix(in srgb, var(--action) 55%, var(--border)); }
+.crit-auto .switch-row { background: transparent; border: 0; padding: 0; }
 
 /* ---------- results ---------- */
 .progress-card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px 16px; margin-bottom: 18px; }
@@ -851,6 +856,8 @@ table.apps .k-flags { margin-top: 4px; }
   background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px; }
 .auto-apply-recent li.aa-sent { border-left: 3px solid var(--good); }
 .auto-apply-recent li.aa-todo { border-left: 3px solid var(--mid); }
+.auto-apply-recent li.aa-stopped, .auto-apply-recent li.aa-archived { border-left: 3px solid var(--border); opacity: .8; }
+.auto-apply-recent .link.danger { color: var(--low); }
 .auto-apply-recent .aa-search { font-size: .92em; }
 .auto-apply-recent .aa-state { font-weight: 600; }
 .auto-apply-recent .aa-state.failed { color: var(--danger, #C2410C); }

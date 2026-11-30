@@ -26,6 +26,9 @@ LOGGER = logging.getLogger(__name__)
 Handler = Callable[[dict], None]
 AUTO_MIN_READABILITY = 95
 _SCHEDULE_LOCK = threading.Lock()
+# Tenu pendant le lancement de l'envoi et pendant un arrêt : un arrêt ne peut pas se glisser entre la
+# vérification « arrêtée ? » et la création de la tentative d'envoi.
+_STOP_LOCK = threading.Lock()
 
 
 class AutoStop(RuntimeError):
@@ -47,9 +50,9 @@ def view(job: dict | None) -> dict | None:
     """Tâche telle que la page la reçoit ; en ``done``, le résultat reflète la session enregistrée."""
     if job is None:
         return None
-    out = {key: job[key] for key in ("id", "application_id", "origin", "status", "step", "error",
-                                     "created_at_utc", "started_at_utc", "finished_at_utc", "consumed_at_utc",
-                                     "attempt_id")}
+    out = {key: job.get(key) for key in ("id", "application_id", "origin", "status", "step", "error",
+                                         "created_at_utc", "started_at_utc", "finished_at_utc", "consumed_at_utc",
+                                         "attempt_id", "stopped_at_utc", "archived_at_utc")}
     for key in ("title", "company"):
         if key in job:
             out[key] = job[key]
@@ -106,9 +109,19 @@ def _offer_removed_before_preparation(application_id: int) -> bool:
     return False
 
 
+def _halted(job: dict) -> bool:
+    """Arrêt demandé par l'utilisateur pendant la préparation : la tâche est close avant l'étape suivante."""
+    if not db.get_preparation_job(job["id"]).get("stopped_at_utc"):
+        return False
+    db.update_preparation_job(job["id"], status="done", step="stopped")
+    return True
+
+
 def _run_auto(job: dict) -> None:
     application_id = job["application_id"]
     params = job["params"]
+    if _halted(job):
+        return
     if application_flow.already_applied_elsewhere(application_id):
         # Même formulaire déjà envoyé via une autre annonce : aucun doublon, aucune rédaction inutile.
         db.update_preparation_job(job["id"], status="done", step="duplicate")
@@ -117,9 +130,20 @@ def _run_auto(job: dict) -> None:
         # Offre retirée : aucune génération inutile et rien à faire pour l'utilisateur, donc aucune notification.
         db.update_preparation_job(job["id"], status="done", step="offer_removed")
         return
+    open_attempt = next((attempt for attempt in db.list_application_attempts(application_id)
+                         if attempt["status"] in {"queued", "running", "needs_user", "manual_open"}), None)
+    if open_attempt is not None:
+        # Une tentative attend déjà (champs à remplir, connexion…) : on la rattache au lieu de tout régénérer
+        # pour finir sur « session déjà ouverte ». Elle se reprend depuis la page de l'auto-candidature.
+        db.update_preparation_job(job["id"], status="done", step="queued_for_submission",
+                                  attempt_id=open_attempt["id"])
+        return
     db.update_preparation_job(job["id"], step="prepare")
-    result = tailoring.prepare(application_id, kinds=params.get("kinds") or ["cv", "lettre"])
+    result = tailoring.prepare(application_id, kinds=params.get("kinds") or ["cv", "lettre"],
+                               mobility=bool(params.get("mobility")))
     db.update_preparation_job(job["id"], session_id=result["session"], result=result)
+    if _halted(job):
+        return
     # Les questions éventuelles sont ignorées : rien n'est ajouté au CV sans réponse de l'utilisateur.
     ids = _ready_documents(job, result)
     options = application_flow.options(application_id)
@@ -128,11 +152,14 @@ def _run_auto(job: dict) -> None:
         db.update_preparation_job(job["id"], status="done", step="manual")
         _notify(job, "auto_apply_manual", f"Documents prêts. {reason}")
         return
-    db.update_preparation_job(job["id"], step="apply")
-    started = application_flow.start(application_id, mode="assisted", cv_document_id=ids.get("cv"),
-                                     letter_document_id=ids.get("lettre"), review_policy="never")
-    db.update_preparation_job(job["id"], status="done", step="queued_for_submission",
-                              attempt_id=started["attempt"]["id"])
+    with _STOP_LOCK:
+        if _halted(job):
+            return
+        db.update_preparation_job(job["id"], step="apply")
+        started = application_flow.start(application_id, mode="assisted", cv_document_id=ids.get("cv"),
+                                         letter_document_id=ids.get("lettre"), review_policy="never")
+        db.update_preparation_job(job["id"], status="done", step="queued_for_submission",
+                                  attempt_id=started["attempt"]["id"])
 
 
 def process(job: dict) -> None:
@@ -144,7 +171,7 @@ def process(job: dict) -> None:
             LOGGER.exception("Préparation %s : échec inattendu", job["id"])
         message = str(exc) or type(exc).__name__
         failed = db.update_preparation_job(job["id"], status="failed", error=message[:1000])
-        if job["origin"] == "auto":
+        if job["origin"] == "auto" and not failed.get("stopped_at_utc"):
             _notify(failed, "auto_apply_failed", message)
 
 
@@ -165,10 +192,13 @@ def _local_midnight_utc() -> datetime:
     return datetime.combine(today, day_time.min, tzinfo=zone).astimezone(timezone.utc)
 
 
-def _safe_offer(offer: dict) -> bool:
-    """Garde-fous communs à la sélection automatique et au choix manuel."""
+def _safe_offer(offer: dict, *, out_of_zone_allowed: bool = False) -> bool:
+    """Garde-fous communs à la sélection automatique et au choix manuel.
+
+    Une offre hors zone n'est jamais prise d'office ; elle ne passe que choisie explicitement par l'utilisateur
+    (bouton robot), le CV portant alors la mention de mobilité vers le lieu du poste."""
     return (offer.get("app_id") is None and not offer.get("auto_apply_at_utc")
-            and offer["status"] != "ignored" and offer.get("in_zone") is not False
+            and offer["status"] != "ignored" and (out_of_zone_allowed or offer.get("in_zone") is not False)
             and offer.get("company_rule") != "excluded" and offer.get("already_applied") is None
             and workflow.nationality_requirement(
                 f"{offer.get('title') or ''} {offer.get('description') or ''}"
@@ -197,11 +227,14 @@ def _recent_item(raw: dict) -> dict:
     item = view(raw)
     attempt = db.get_application_attempt(raw["attempt_id"]) if raw.get("attempt_id") else None
     sent = application_flow.already_sent(raw["application_id"])
-    preparation_resumable = raw["status"] == "failed" and attempt is None
+    held = bool(raw.get("stopped_at_utc") or raw.get("archived_at_utc"))  # plus jamais repris par le robot
+    preparation_resumable = raw["status"] == "failed" and attempt is None and not held
     item.update(attempt=attempt, proofs={}, supervision=None, sent_by_hand=sent and attempt is not None
                 and attempt["status"] != "submitted",
                 preparation_resumable=preparation_resumable,
-                resumable=not sent and (preparation_resumable or resumable(attempt)))
+                resumable=not sent and not held and (preparation_resumable or resumable(attempt)),
+                stopped=bool(raw.get("stopped_at_utc")), archived=bool(raw.get("archived_at_utc")),
+                stoppable=not sent and not raw.get("stopped_at_utc") and _stoppable(raw, attempt))
     try:
         proof = archive.directory_of(raw["application_id"]) / "envoi"
     except db.NotFound:  # archive absente ou déplacée : l'état reste affichable, sans preuves
@@ -240,6 +273,9 @@ def activity(job_id: int) -> dict:
     if job.get("error"):
         events.append({"at": job.get("finished_at_utc"), "level": "error", "label": "Préparation arrêtée",
                        "detail": job["error"]})
+    if job.get("stopped_at_utc"):
+        events.append({"at": job["stopped_at_utc"], "level": "warning", "label": "Arrêtée par toi",
+                       "detail": "Le robot n'y touche plus : rien n'a été ni ne sera envoyé par lui."})
     if attempt:
         events.append({"at": attempt.get("created_at_utc"), "level": "info", "label": "Tentative d'envoi",
                        "detail": f"Mode {attempt['mode']} · fournisseur {attempt['provider']} · état {attempt['status']}."})
@@ -333,11 +369,64 @@ def retry_all() -> dict:
 def retry_preparation(job_id: int) -> dict:
     """Recrée une préparation automatique échouée ; l'ancienne reste consultable dans le journal."""
     job = db.get_preparation_job(job_id)
-    if job["origin"] != "auto" or job["status"] != "failed" or job.get("attempt_id") is not None:
+    if (job["origin"] != "auto" or job["status"] != "failed" or job.get("attempt_id") is not None
+            or job.get("stopped_at_utc") or job.get("archived_at_utc")):
         raise db.Conflict("Cette préparation automatique ne peut pas être relancée.")
     created = db.create_preparation_job(job["application_id"], origin="auto", params=job["params"])
     wake()
     return view(created)
+
+
+def _stoppable(job: dict, attempt: dict | None) -> bool:
+    """Quelque chose reste à faire pour le robot : préparation en file ou en cours, ou envoi pas encore cliqué."""
+    if attempt is not None:
+        return attempt["status"] in db.ATTEMPT_STOPPABLE and not attempt.get("submit_clicked_at_utc")
+    return job["status"] in db.PREPARATION_ACTIVE or job["status"] == "failed"
+
+
+def _auto_job(job_id: int) -> dict:
+    job = db.get_preparation_job(job_id)
+    if job["origin"] != "auto":
+        raise db.NotFound("Auto-candidature introuvable.")
+    return job
+
+
+def stop(job_id: int) -> dict:
+    """Arrête une auto-candidature : plus de préparation ni d'envoi par le robot, ni reprise par « Tout reprendre ».
+
+    Si le formulaire est en cours de remplissage, le robot s'arrête au plus tard juste avant le clic d'envoi.
+    Une candidature dont l'envoi a déjà été cliqué ne peut plus être arrêtée.
+    """
+    with _STOP_LOCK:
+        job = _auto_job(job_id)
+        if application_flow.already_sent(job["application_id"]):
+            raise db.Conflict("Cette candidature est déjà envoyée ou abandonnée : il n'y a plus rien à arrêter.")
+        attempt = db.get_application_attempt(job["attempt_id"]) if job.get("attempt_id") else None
+        if attempt is not None and attempt["status"] in db.ATTEMPT_STOPPABLE:
+            stopped = db.stop_application_attempt(attempt["id"], {
+                "kind": "stopped_by_user", "action": "skip",
+                "message": "Arrêtée par toi : le robot ne l'enverra pas."})
+            if not stopped:
+                raise db.Conflict("Le robot a déjà cliqué sur « Envoyer » : la candidature est peut-être partie, "
+                                  "elle ne peut plus être arrêtée. Vérifie la confirmation dans le journal.")
+        elif attempt is not None and (attempt["status"] == "submitted" or attempt.get("submit_clicked_at_utc")):
+            raise db.Conflict("Cette candidature est déjà envoyée : il n'y a plus rien à arrêter.")
+        db.stop_preparation_job(job_id)
+    LOGGER.info("Auto-candidature %s arrêtée par l'utilisateur", job_id)
+    return _recent_item(db.get_preparation_job(job_id))
+
+
+def set_archived(job_id: int, archived: bool = True) -> dict:
+    """Retire une auto-candidature de la page (elle reste dans le suivi) ; une candidature encore active est
+    d'abord arrêtée, pour que rien ne parte sans être visible."""
+    job = _auto_job(job_id)
+    if archived:
+        attempt = db.get_application_attempt(job["attempt_id"]) if job.get("attempt_id") else None
+        if (not job.get("stopped_at_utc") and not application_flow.already_sent(job["application_id"])
+                and _stoppable(job, attempt)):
+            stop(job_id)
+    db.set_auto_preparations_archived(job["application_id"], archived)
+    return _recent_item(db.get_preparation_job(job_id))
 
 
 def schedule(search_id: int) -> list[int]:
@@ -375,8 +464,8 @@ def schedule_offer(offer_id: int) -> dict:
             raise db.NotFound("Recherche introuvable.")
         if offer.get("auto_apply_at_utc") or offer.get("app_id") is not None:
             raise db.Conflict("Cette offre est déjà dans la file ou dans le suivi.")
-        if not _safe_offer(offer):
-            raise db.Conflict("Cette offre ne peut pas être confiée au robot (offre expirée, masquée, hors zone, "
+        if not _safe_offer(offer, out_of_zone_allowed=True):
+            raise db.Conflict("Cette offre ne peut pas être confiée au robot (offre expirée, masquée, "
                               "entreprise exclue ou candidature déjà envoyée).")
         used = db.auto_applied_offer_count(search["id"], _local_midnight_utc())
         if used >= search["auto_apply"]["daily_limit"]:
@@ -385,7 +474,8 @@ def schedule_offer(offer_id: int) -> dict:
             raise db.Conflict("Cette offre est déjà dans la file automatique.")
         application = archive.on_created(db.create_application({"offer_id": offer_id}))
         job = db.create_preparation_job(application["id"], origin="auto",
-                                        params={"offer_id": offer_id, "selected_by_user": True})
+                                        params={"offer_id": offer_id, "selected_by_user": True,
+                                                "mobility": offer.get("in_zone") is False})
     LOGGER.info("Auto-candidature : offre %s choisie manuellement et confiée à la file", offer_id)
     wake()
     return {"queued": True, "job_id": job["id"], "application_id": application["id"]}
@@ -398,6 +488,9 @@ def configure(search_id: int, *, enabled: bool, min_score: int, daily_limit: int
 
 
 # ---------------------------------------------------------------- file
+
+
+POLL_INTERVAL_S = 60
 
 
 class PreparationQueue:
@@ -433,20 +526,29 @@ class PreparationQueue:
 
     def _work(self) -> None:
         while not self._stop.is_set():
-            token = self._wake.get()
+            try:
+                token = self._wake.get(timeout=POLL_INTERVAL_S)
+            except queue.Empty:
+                # Sans signal : les préparations confiées par un autre processus (actualisation quotidienne
+                # `cli refresh`) ne réveillent pas ce fil ; un passage régulier les prend en charge.
+                self._drain()
+                continue
             try:
                 if token is None or self._stop.is_set():
                     continue
-                while not self._stop.is_set():
-                    job = db.claim_next_preparation_job()
-                    if job is None:
-                        break
-                    try:
-                        self._handler(job)
-                    except Exception:
-                        LOGGER.exception("Fil des préparations : échec pour la tâche %s", job["id"])
+                self._drain()
             finally:
                 self._wake.task_done()
+
+    def _drain(self) -> None:
+        while not self._stop.is_set():
+            job = db.claim_next_preparation_job()
+            if job is None:
+                break
+            try:
+                self._handler(job)
+            except Exception:
+                LOGGER.exception("Fil des préparations : échec pour la tâche %s", job["id"])
 
 
 _QUEUE: PreparationQueue | None = None

@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .common import CV_SECTION_TYPES, compact_text, detect_date_style, identify_section
+from .common import CV_SECTION_TYPES, compact_text, detect_date_style, identify_section, is_relocation
 
 _EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 _PHONE_RE = re.compile(r"(?:\+|\b0)\d[\d .()-]{7,}\d")
@@ -26,7 +26,7 @@ _YEAR_RE = re.compile(r"\b(?:19|20)\d{2}\b")
 _DATE_ONLY_RE = re.compile(r"^\s*(?:19|20)\d{2}\s*(?:[–\-—]|à|to)?\s*(?:(?:19|20)\d{2})?\s*$", re.I)
 _TARGET_RE = re.compile(r"\b(alternance|stage|internship|apprenticeship|cdi|cdd|freelance|emploi|job|poste)\b", re.I)
 _BULLET_CHARS = "•●▪■◦‣-–—*·➢✓►▸"
-_MOBILITY_RE = re.compile(r"\b(mobilit[ée]|disponible|permis b?)\b", re.I)
+_DECLARATION_RE = re.compile(r"\b(disponible|permis b?)\b", re.I)
 _ENTRY_TYPES = {"experience", "project", "education", "certification"}
 
 
@@ -438,13 +438,15 @@ def _contact_kind(text: str, icon: str | None) -> str:
     for kind, pattern in _CONTACT_KINDS.items():
         if pattern.search(text):
             return kind
+    if is_relocation(text):
+        return "mobility"  # « Mobile à Nantes, France » : remplacée par le lieu du poste, ou retirée
     if icon:
         code = ord(icon.strip()[0]) if icon.strip() else 0
         if code in {0xF041, 0xF3C5, 0xF015, 0xF124, 0x1F4CD, 0x2302, 0x1F3E0, 0x1F4CC} \
-                and not _MOBILITY_RE.search(text):
+                and not _DECLARATION_RE.search(text):
             return "city"
-    if _MOBILITY_RE.search(text) and len(text.split()) <= 10:
-        return "mobility"  # « Mobilité : Nantes et France » : déclaration du candidat, conservée telle quelle
+    if _DECLARATION_RE.search(text) and len(text.split()) <= 10:
+        return "declaration"  # « Permis B », « Disponible en mars » : déclaration du candidat, conservée telle quelle
     if len(text.split()) <= 6 and _POSTAL_RE.search(text):
         return "city"
     return "other"

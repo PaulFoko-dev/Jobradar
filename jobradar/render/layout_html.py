@@ -22,6 +22,7 @@ from .common import (
     escaped,
     format_period_styled,
     identity_lines,
+    is_relocation,
     language_of,
     normalize,
     section_title,
@@ -53,8 +54,10 @@ def contact_lines(spec: dict, identity: dict, language: str, *, keep_other: bool
     """Lignes de coordonnées dans l'ordre du modèle : (type, texte, icône du modèle).
 
     E-mail, téléphone, lieu et lien viennent de l'identité ; le lieu est celui de résidence avec son code postal
-    (« Meaux (77100) »). La mobilité vient de l'offre si une mention est demandée, sinon la ligne du modèle (déclaration
-    du candidat) est conservée. Les lignes sans équivalent (école…) sont conservées dans une rubrique « Contact »."""
+    (« Meaux (77100) »). La mobilité ne vient que de l'offre : quand une mention est demandée (offre hors zone), elle
+    prend la place de la ligne de mobilité du modèle ; sinon cette ligne (« Mobile à Nantes, France ») est retirée, car
+    elle désignerait un autre lieu que celui du poste. Les déclarations (« Permis B ») sont conservées telles quelles,
+    les lignes sans équivalent (école…) dans une rubrique « Contact »."""
     _, _, links = identity_lines(identity, language)
     city = compact_text(identity.get("residence_city")) or compact_text(identity.get("city"))
     postal = compact_text(identity.get("postal_code"))
@@ -65,11 +68,15 @@ def contact_lines(spec: dict, identity: dict, language: str, *, keep_other: bool
     used: set[str] = set()
     for item in spec.get("lines") or []:
         kind = item.get("kind")
+        text = compact_text(item.get("text"))
+        if kind in ("mobility", "city", "other") and is_relocation(text):
+            kind = "mobility"  # modèles importés avant la détection de « Mobile à … »
+        elif kind == "mobility":
+            kind = "declaration"  # « Permis B », « Disponible… » classés en mobilité par les anciens imports
         if kind in used:
             continue
-        if kind == "mobility" and not values["mobility"]:
-            lines.append(("mobility", compact_text(item.get("text")), item.get("icon")))
-            used.add(kind)
+        if kind == "declaration":
+            lines.append(("other", text, item.get("icon")))
         elif kind in values and values[kind]:
             lines.append((kind, values[kind], item.get("icon")))
             used.add(kind)

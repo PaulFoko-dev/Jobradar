@@ -4,6 +4,7 @@ import re
 
 import httpx
 
+from . import geo
 from .common import HEADERS, html_to_text, polite_pause, strip_contract_words
 
 BASE = "https://www.hellowork.com"
@@ -48,9 +49,14 @@ def collect(criteria: dict, cfg: dict, known_urls: set, log) -> list[dict]:
     out, seen = [], set()
     with httpx.Client(headers=HEADERS, timeout=25, follow_redirects=True) as client:
         for loc in criteria.get("locations", []):
+            if not geo.is_france(loc):
+                continue  # HelloWork ne publie que des offres en France
             for q in queries:
                 for contract in contracts or [None]:
                     params = {"k": q, "l": loc["search_term"]}
+                    if loc.get("kind") == "city":
+                        # sans rayon, HelloWork ne garde que la commune elle-même (souvent 0 offre)
+                        params["ray"] = next((r for r in (10, 20, 30, 50, 100) if r >= int(loc.get("radius_km") or 30)), 100)
                     if contract:
                         params["c"] = contract
                     ids = []

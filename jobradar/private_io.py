@@ -116,7 +116,7 @@ def plain_copies(files: dict[str, str]) -> Iterator[dict[str, str]]:
     try:
         copies = {}
         for key, path in files.items():
-            target = directory / Path(path).name  # le site voit le vrai nom du fichier
+            target = _free_target(directory, Path(path).name)  # le vrai nom, raccourci si un site le refuserait
             target.write_bytes(read_bytes(Path(path)))
             os.chmod(target, 0o600)
             copies[key] = str(target)
@@ -126,25 +126,57 @@ def plain_copies(files: dict[str, str]) -> Iterator[dict[str, str]]:
 
 
 # Copies déchiffrées gardées pour un onglet confié à l'utilisateur : clé (ex. « tentative-41 ») -> (dossier, date).
-_HELD: dict[str, tuple[Path, float]] = {}
+_HELD: dict[str, tuple[Path, float, dict[str, str], dict[str, str]]] = {}  # dossier, date, sources, copies
 _HELD_LOCK = threading.Lock()
 HELD_PREFIX = "jobradar-onglet-"  # distinct des copies de la durée d'un dépôt
 HELD_MAX_AGE_S = 12 * 3600
 
 
+UPLOAD_NAME_MAX = 45
+
+
+def upload_name(name: str) -> str:
+    """Nom remis à un site : au plus 45 caractères, extension gardée (certains refusent au-delà de 50)."""
+    if len(name) <= UPLOAD_NAME_MAX:
+        return name
+    path = Path(name)
+    return path.stem[:UPLOAD_NAME_MAX - len(path.suffix)].rstrip("_-. ") + path.suffix
+
+
+def _free_target(directory: Path, name: str) -> Path:
+    """Chemin de copie au nom ``upload_name`` jamais déjà pris : deux noms raccourcis à l'identique
+    (CV et lettre d'un nom très long) ne s'écrasent pas l'un l'autre."""
+    target = directory / upload_name(name)
+    index = 2
+    while target.exists():
+        path = Path(upload_name(name))
+        suffix = f"_{index}"
+        target = directory / (path.stem[:UPLOAD_NAME_MAX - len(path.suffix) - len(suffix)] + suffix + path.suffix)
+        index += 1
+    return target
+
+
 def hold_plain_copies(key: str, files: dict[str, str]) -> dict[str, str]:
     """Copies déchiffrées qui survivent à la session du robot, pour un onglet laissé ouvert à l'utilisateur.
 
-    Les copies précédentes de la même clé sont d'abord supprimées. À libérer par ``release_held``."""
+    Les copies encore présentes de la même clé et des mêmes fichiers sont reprises telles quelles : l'onglet
+    laissé ouvert (candidature remise en fin de file, reprise) y pointe encore, les supprimer lui ferait
+    envoyer une pièce jointe illisible. Sinon elles sont remplacées. À libérer par ``release_held``."""
+    with _HELD_LOCK:
+        held = _HELD.get(key)
+    if held is not None and held[2] == dict(files) and all(Path(path).is_file() for path in held[3].values()):
+        return dict(held[3])
     release_held(key)
     if not any(is_sealed(Path(path)) for path in files.values()):
         return dict(files)
-    directory = Path(tempfile.mkdtemp(prefix=HELD_PREFIX))
+    # Le numéro du processus est dans le nom : le nettoyage d'un AUTRE JobRadar (tests, second lancement) ne
+    # supprime jamais les copies d'un processus encore en vie, dont le robot lit le CV pendant le dépôt.
+    directory = Path(tempfile.mkdtemp(prefix=f"{HELD_PREFIX}{os.getpid()}-"))
     os.chmod(directory, 0o700)
     copies = {}
     try:
         for name, path in files.items():
-            target = directory / Path(path).name  # le site voit le vrai nom du fichier
+            target = _free_target(directory, Path(path).name)  # le site voit le vrai nom, raccourci au besoin
             target.write_bytes(read_bytes(Path(path)))
             os.chmod(target, 0o600)
             copies[name] = str(target)
@@ -152,7 +184,7 @@ def hold_plain_copies(key: str, files: dict[str, str]) -> dict[str, str]:
         shutil.rmtree(directory, ignore_errors=True)
         raise
     with _HELD_LOCK:
-        _HELD[key] = (directory, time.time())
+        _HELD[key] = (directory, time.time(), dict(files), dict(copies))
     return copies
 
 
@@ -192,7 +224,26 @@ def release_all_held(*, orphans: bool = False) -> None:
         return
     for orphan in Path(tempfile.gettempdir()).glob(f"{HELD_PREFIX}*"):
         try:
-            if orphan.is_dir() and orphan.stat().st_uid == os.getuid():
+            if not orphan.is_dir() or orphan.stat().st_uid != os.getuid():
+                continue
+            # Trop ancien, il est supprimé même si son numéro de processus est vivant : après un arrêt brutal,
+            # ce numéro est souvent repris par un processus sans rapport.
+            too_old = time.time() - orphan.stat().st_mtime > HELD_MAX_AGE_S
+            if too_old or not _owner_alive(orphan.name):
                 shutil.rmtree(orphan, ignore_errors=True)
         except OSError:
             continue
+
+
+def _owner_alive(name: str) -> bool:
+    """Le processus qui a créé ce dossier tourne-t-il encore (autre que celui-ci, qui démarre) ?"""
+    owner = name[len(HELD_PREFIX):].split("-", 1)[0]
+    if not owner.isdigit() or int(owner) == os.getpid():
+        return False  # ancien format sans numéro, ou ce processus : restes d'un arrêt précédent
+    try:
+        os.kill(int(owner), 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True

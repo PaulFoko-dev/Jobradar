@@ -39,6 +39,8 @@ def main():
     s.add_argument("--open", action="store_true", help="ouvrir le navigateur")
     r = sub.add_parser("refresh")
     r.add_argument("--id", type=int)
+    rs = sub.add_parser("rescore", help="ré-analyse les offres avec la méthode de score actuelle")
+    rs.add_argument("--id", type=int, help="une seule recherche (toutes par défaut)")
     sub.add_parser("backup", help="sauvegarde ZIP : base, configuration et archives des candidatures")
     sub.add_parser("navigateur", help="ouvre le navigateur dédié aux candidatures")
     restore = sub.add_parser("restaurer", help="restaure une sauvegarde ZIP dans un dossier de données vide")
@@ -62,6 +64,10 @@ def main():
         if args.open:
             threading.Timer(1.5, webbrowser.open, [f"http://127.0.0.1:{args.port}"]).start()
         uvicorn.run("jobradar.server:app", host="127.0.0.1", port=args.port)
+    elif args.cmd == "rescore":
+        targets = [db.get_search(args.id)] if args.id else db.list_searches()
+        for s in filter(None, targets):
+            pipeline.rescore(s["id"])
     elif args.cmd == "backup":
         result = export.backup()
         print(f"Sauvegarde créée : {config.DATA_DIR / 'sauvegardes' / result['path']} "

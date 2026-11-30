@@ -54,6 +54,10 @@ async def lifespan(_app: FastAPI):
     # un simple `import jobradar.server` (outil, test, vérification) ne doit pas toucher aux données.
     db.init()
     load_config()
+    interrupted = db.close_interrupted_runs()
+    if interrupted:
+        LOGGER.info("Recherches interrompues par l'arrêt précédent : %s (leurs offres déjà collectées sont gardées)",
+                    interrupted)
     try:
         merged = application_flow.merge_duplicate_applications()
         if merged:
@@ -494,6 +498,11 @@ def update_search(sid: int, body: SearchIn):
 
 @app.delete("/api/searches/{sid}")
 def delete_search(sid: int):
+    if not db.get_search(sid):
+        raise HTTPException(404)
+    if pipeline.is_active(sid):
+        raise HTTPException(409, "Cette recherche est en cours d'exécution : attends la fin avant de la supprimer.")
+    pipeline.dequeue(sid)
     db.delete_search(sid)
     return {"ok": True}
 
@@ -503,10 +512,9 @@ def run(sid: int, score_only: bool = False):
     if not db.get_search(sid):
         raise HTTPException(404)
     try:
-        pipeline.run_in_background(sid, score_only)
+        return pipeline.run_in_background(sid, score_only)
     except RuntimeError as e:
         raise HTTPException(409, str(e))
-    return {"started": True}
 
 
 class AutoApplyIn(BaseModel):
@@ -535,6 +543,21 @@ def auto_apply_activity(job_id: int):
 @app.post("/api/auto-apply/jobs/{job_id}/retry")
 def retry_auto_apply_preparation(job_id: int):
     return preparation.retry_preparation(job_id)
+
+
+@app.post("/api/auto-apply/jobs/{job_id}/stop")
+def stop_auto_apply(job_id: int):
+    return preparation.stop(job_id)
+
+
+@app.post("/api/auto-apply/jobs/{job_id}/archive")
+def archive_auto_apply(job_id: int):
+    return preparation.set_archived(job_id)
+
+
+@app.post("/api/auto-apply/jobs/{job_id}/unarchive")
+def unarchive_auto_apply(job_id: int):
+    return preparation.set_archived(job_id, archived=False)
 
 
 @app.get("/api/searches/{sid}/auto-apply")
@@ -1220,6 +1243,22 @@ def approve_application_attempt(attempt_id: int):
 @app.post("/api/application-attempts/{attempt_id}/answers")
 def answer_application_fields(attempt_id: int, body: ApplicationAnswersIn):
     return application_flow.answer_fields(attempt_id, [item.model_dump() for item in body.answers])
+
+
+class ApplicationSuggestIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    selector: str = Field(min_length=1, max_length=500)
+
+
+@app.post("/api/application-attempts/{attempt_id}/suggest")
+def suggest_application_answer(attempt_id: int, body: ApplicationSuggestIn):
+    try:
+        return application_flow.suggest_answer(attempt_id, body.selector)
+    except ai.AIError as exc:  # QuotaError comprise
+        raise HTTPException(502, str(exc))
+    except ValueError as exc:  # champ non éligible, ou texte de l'IA refusé deux fois par les garde-fous
+        raise HTTPException(422, str(exc)) from None
 
 
 @app.get("/api/applications/{aid}/archive")

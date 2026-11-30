@@ -7,6 +7,7 @@ from datetime import date, timedelta
 
 import httpx
 
+from . import geo
 from .common import html_to_text
 
 SEARCH_URL = "https://api.apprentissage.beta.gouv.fr/api/job/v1/search"
@@ -58,6 +59,8 @@ def collect(criteria: dict, cfg: dict, known_urls: set, log) -> list[dict]:
     out, seen = [], set(known_urls)
     with httpx.Client(headers=headers, timeout=25) as client:
         for loc in criteria.get("locations") or [{}]:
+            if loc and not geo.is_france(loc):
+                continue  # offres en France uniquement
             params = {}
             if loc.get("lat") is not None and loc.get("lng") is not None:
                 params.update(latitude=loc["lat"], longitude=loc["lng"],

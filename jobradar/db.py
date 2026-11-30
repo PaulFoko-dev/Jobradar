@@ -1,6 +1,7 @@
 """Stockage SQLite : recherches, offres, règles par entreprise, candidatures, entretiens."""
 import json
 import math
+import os
 import re
 import sqlite3
 import uuid
@@ -954,6 +955,19 @@ def follow_up_context(app_id: int) -> dict:
         return context
 
 
+def offer_brief(app_id: int) -> dict:
+    """Offre résumée pour rédiger une réponse de formulaire : poste, entreprise, missions, profil recherché."""
+    with connect() as c:
+        r = _get_app(c, app_id)
+        o = c.execute("SELECT analysis_json FROM offers WHERE id=?", (r["offer_id"],)).fetchone() \
+            if r["offer_id"] else None
+    analysis = json.loads(o["analysis_json"]) if o and o["analysis_json"] else {}
+    brief = {"title": r["title"], "company": r["company"] or "", "location": r["location"] or "",
+             "summary": analysis.get("summary") or "", "missions": analysis.get("missions") or [],
+             "profile_sought": analysis.get("profile") or []}
+    return {key: value for key, value in brief.items() if value not in ("", [])}
+
+
 def record_follow_up_draft(app_id: int, draft: dict) -> None:
     with connect() as c:
         _get_app(c, app_id)
@@ -1183,8 +1197,48 @@ def update_offer(offer_id: int, fields: dict):
 def start_run(search_id: int) -> int:
     with connect() as c:
         return c.execute(
-            "INSERT INTO runs(search_id, started_at, status) VALUES (?,?,'running')", (search_id, now())
+            "INSERT INTO runs(search_id, started_at, status, pid) VALUES (?,?,'running',?)",
+            (search_id, now(), os.getpid()),
         ).lastrowid
+
+
+def save_run_progress(run_id: int, stats: dict, log: str):
+    """Statistiques et journal enregistrés en cours d'exécution : un arrêt du serveur n'efface plus tout."""
+    with connect() as c:
+        c.execute("UPDATE runs SET stats_json=?, log=? WHERE id=? AND status='running'",
+                  (json.dumps(stats), log, run_id))
+
+
+RUN_MAX_AGE = timedelta(hours=24)
+
+
+def _process_alive(pid: int | None) -> bool:
+    if not pid or pid == os.getpid():
+        return False  # au démarrage, ce processus n'a encore rien lancé : une exécution à son nom est orpheline
+    if os.name == "nt":
+        return False  # os.kill(pid, 0) terminerait le processus sous Windows : comportement d'avant
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def close_interrupted_runs() -> int:
+    """Exécutions restées « en cours » dont le processus a disparu (arrêt du serveur, actualisation tuée).
+
+    Celles d'un autre processus encore vivant (actualisation quotidienne en parallèle) restent en cours ;
+    au-delà de 24 h, une exécution est close quoi qu'il en soit (numéro de processus réattribué).
+    """
+    oldest = (utcnow() - RUN_MAX_AGE).strftime("%Y-%m-%dT%H:%M:%S")
+    with connect() as c:
+        rows = c.execute("SELECT id, pid, started_at FROM runs WHERE status='running'").fetchall()
+        orphans = [r["id"] for r in rows if not _process_alive(r["pid"]) or str(r["started_at"]) < oldest]
+        for run_id in orphans:
+            c.execute("UPDATE runs SET status='interrupted', finished_at=? WHERE id=?", (now(), run_id))
+        return len(orphans)
 
 
 def finish_run(run_id: int, status: str, stats: dict, log: str):
@@ -1419,7 +1473,7 @@ def transition_application_attempt(attempt_id: int, *, expected: set[str], statu
         submitted = timestamp if status == "submitted" else row["submitted_at_utc"]
         c.execute(
             """UPDATE application_attempts SET status=?, intervention_json=?, error=?,
-               submitted_at_utc=?, updated_at_utc=? WHERE id=?""",
+               submitted_at_utc=?, updated_at_utc=?, not_before_utc=NULL WHERE id=?""",
             (status, json.dumps(intervention, ensure_ascii=False) if intervention else None,
              error, submitted, timestamp, attempt_id),
         )
@@ -1458,6 +1512,9 @@ def answer_application_attempt(attempt_id: int, answers: list[dict]) -> dict:
         return _attempt_row(c.execute("SELECT * FROM application_attempts WHERE id=?", (attempt_id,)).fetchone())
 
 
+INTERRUPTED_ERROR = "Traitement interrompu par un arrêt de JobRadar ; reprise planifiée."
+
+
 def recover_application_attempts() -> int:
     """Après arrêt brutal, remet les traitements interrompus dans la file.
 
@@ -1471,12 +1528,58 @@ def recover_application_attempts() -> int:
                WHERE status='running' AND submit_clicked_at_utc IS NOT NULL""",
             (json.dumps(UNCONFIRMED_SUBMISSION, ensure_ascii=False), timestamp),
         ).rowcount
-        return unconfirmed + c.execute(
+        interrupted = c.execute(
             """UPDATE application_attempts SET status='queued', updated_at_utc=?,
-               error='Traitement interrompu par un arrêt de JobRadar ; reprise planifiée.'
+               error=?
                WHERE status='running' AND submit_clicked_at_utc IS NULL""",
-            (timestamp,),
+            (timestamp, INTERRUPTED_ERROR),
         ).rowcount
+        # Reprise du navigateur programmée par une minuterie en mémoire, perdue à l'arrêt : sans cela la tentative
+        # resterait « reprise programmée » pour toujours. Jamais après un clic d'envoi. L'intervention peut être
+        # chiffrée : elle est lue par _attempt_row, et une ligne illisible ne bloque jamais le démarrage.
+        scheduled = 0
+        rows = c.execute("""SELECT * FROM application_attempts
+                            WHERE status='needs_user' AND submit_clicked_at_utc IS NULL""").fetchall()
+        for row in rows:
+            try:
+                kind = (_attempt_row(row).get("intervention") or {}).get("kind")
+            except Exception:  # noqa: BLE001 - intervention illisible : la tentative reste à reprendre à la main
+                continue
+            if kind == "browser_retry_scheduled":
+                scheduled += c.execute(
+                    """UPDATE application_attempts SET status='queued', updated_at_utc=?
+                       WHERE id=? AND status='needs_user' AND submit_clicked_at_utc IS NULL""",
+                    (timestamp, row["id"])).rowcount
+        return unconfirmed + interrupted + scheduled
+
+
+def clear_submit_clicked(attempt_id: int) -> None:
+    """Le site a refusé l'envoi en affichant ses erreurs sur le formulaire toujours ouvert : rien n'est parti,
+    la tentative peut être complétée puis reprise. Uniquement pendant la session qui vient de cliquer."""
+    timestamp = utc_iso(utcnow(), "updated_at")
+    with connect() as c:
+        c.execute("""UPDATE application_attempts SET submit_clicked_at_utc=NULL, updated_at_utc=?
+                     WHERE id=? AND status='running'""", (timestamp, attempt_id))
+
+
+def record_submission_after_stop(attempt_id: int) -> None:
+    """Un bouton d'étape a envoyé la candidature alors que l'utilisateur venait de l'arrêter : le fait l'emporte.
+
+    La session redevient « en cours » avec le clic enregistré, pour être close comme envoyée : la montrer
+    arrêtée et non envoyée inviterait à postuler une seconde fois.
+    """
+    timestamp = utc_iso(utcnow(), "updated_at")
+    with connect() as c:
+        c.execute("""UPDATE application_attempts SET status='running', submit_clicked_at_utc=?, intervention_json=NULL,
+                     updated_at_utc=? WHERE id=? AND status='cancelled'""", (timestamp, timestamp, attempt_id))
+
+
+def ensure_attempt_running(attempt_id: int) -> None:
+    """Avant chaque clic qui peut faire avancer ou envoyer le formulaire : la session ne doit pas avoir été arrêtée."""
+    with connect() as c:
+        row = c.execute("SELECT status FROM application_attempts WHERE id=?", (attempt_id,)).fetchone()
+    if row is None or row["status"] != "running":
+        raise Conflict("La session n'est plus en cours (arrêtée) : le robot ne clique plus rien.")
 
 
 def mark_submit_clicked(attempt_id: int) -> None:
@@ -1492,12 +1595,38 @@ def mark_submit_clicked(attempt_id: int) -> None:
             raise Conflict("La session n'est plus en cours : envoi annulé par sécurité.")
 
 
+ATTEMPT_STOPPABLE = ("queued", "running", "needs_user", "failed", "manual_open")
+
+
+def stop_application_attempt(attempt_id: int, intervention: dict) -> bool:
+    """Annule une session tant que le clic d'envoi n'a pas eu lieu ; faux sinon.
+
+    Une seule requête : ``mark_submit_clicked`` exige l'état ``running``, donc soit l'arrêt passe et le robot
+    ne pourra plus cliquer « Envoyer », soit le clic est déjà enregistré et l'arrêt est refusé.
+    """
+    timestamp = utc_iso(utcnow(), "updated_at")
+    with connect() as c:
+        done = c.execute(
+            f"""UPDATE application_attempts SET status='cancelled', intervention_json=?, updated_at_utc=?,
+                not_before_utc=NULL WHERE id=? AND submit_clicked_at_utc IS NULL
+                AND status IN ({",".join("?" * len(ATTEMPT_STOPPABLE))})""",
+            (json.dumps(intervention, ensure_ascii=False), timestamp, attempt_id, *ATTEMPT_STOPPABLE),
+        ).rowcount == 1
+        if done:
+            _settle_attempt_notifications(c, attempt_id)
+        return done
+
+
 def claim_next_application_attempt() -> dict | None:
     """Réserve atomiquement la plus ancienne session ; un seul worker peut la gagner."""
     timestamp = utc_iso(utcnow(), "updated_at")
     with connect() as c:
+        # Une candidature remise en fin de file (étape humaine en attente) garde son tour et n'est reprise
+        # qu'après ``not_before_utc`` : les autres offres passent pendant que tu finis ta connexion.
         row = c.execute(
-            "SELECT id FROM application_attempts WHERE status='queued' ORDER BY created_at_utc, id LIMIT 1"
+            """SELECT id FROM application_attempts
+               WHERE status='queued' AND (not_before_utc IS NULL OR not_before_utc <= ?)
+               ORDER BY COALESCE(queued_at_utc, created_at_utc), id LIMIT 1""", (timestamp,)
         ).fetchone()
         if row is None:
             return None
@@ -1508,6 +1637,41 @@ def claim_next_application_attempt() -> dict | None:
         if not won:
             return None
         return _attempt_row(c.execute("SELECT * FROM application_attempts WHERE id=?", (row["id"],)).fetchone())
+
+
+def defer_application_attempt(attempt_id: int, intervention: dict, *, delay_s: float) -> dict:
+    """Remet en fin de file une tentative qui attend une étape humaine, reprise au plus tôt dans ``delay_s``.
+
+    Les notifications de la tentative restent actives : la demande faite à l'utilisateur tient toujours.
+    Jamais après un clic d'envoi (un doublon partirait chez le recruteur).
+    """
+    now_ = utcnow()
+    timestamp = utc_iso(now_, "updated_at")
+    not_before = utc_iso(now_ + timedelta(seconds=delay_s), "not_before")
+    with connect() as c:
+        done = c.execute(
+            """UPDATE application_attempts SET status='queued', intervention_json=?, error=NULL,
+               queued_at_utc=?, not_before_utc=?, updated_at_utc=?
+               WHERE id=? AND status='running' AND submit_clicked_at_utc IS NULL""",
+            (json.dumps(intervention, ensure_ascii=False), timestamp, not_before, timestamp, attempt_id),
+        ).rowcount
+        row = c.execute("SELECT * FROM application_attempts WHERE id=?", (attempt_id,)).fetchone()
+        if row is None:
+            raise NotFound("Session de candidature introuvable.")
+        if not done:
+            raise Conflict(f"La session est déjà au statut « {row['status']} ».")
+        return _attempt_row(row)
+
+
+def next_deferred_delay() -> float | None:
+    """Secondes avant qu'une tentative remise en fin de file redevienne prenable (``None`` : aucune)."""
+    with connect() as c:
+        row = c.execute("""SELECT MIN(not_before_utc) FROM application_attempts
+                           WHERE status='queued' AND not_before_utc IS NOT NULL""").fetchone()
+    if not row or not row[0]:
+        return None
+    due = datetime.fromisoformat(row[0].replace("Z", "+00:00"))
+    return max(0.0, (due - utcnow()).total_seconds())
 
 
 def set_auto_apply(search_id: int, *, enabled: bool, min_score: int, daily_limit: int) -> dict:
@@ -1631,9 +1795,35 @@ def consume_preparation_jobs(application_id: int) -> None:
 
 
 def recover_preparation_jobs() -> int:
-    """Après un arrêt de JobRadar, les préparations interrompues repartent depuis le début."""
+    """Après un arrêt de JobRadar, les préparations interrompues repartent depuis le début, sauf celles que
+    l'utilisateur a arrêtées pendant qu'elles tournaient : elles sont closes."""
     with connect() as c:
+        c.execute("""UPDATE preparation_jobs SET status='done', step='stopped', finished_at_utc=?
+                     WHERE status='running' AND stopped_at_utc IS NOT NULL""", (utc_iso(utcnow(), "finished_at"),))
         return c.execute("UPDATE preparation_jobs SET status='queued', step=NULL WHERE status='running'").rowcount
+
+
+def stop_preparation_job(job_id: int) -> dict:
+    """Arrêt demandé par l'utilisateur : une tâche en attente est close tout de suite, une tâche en cours
+    s'arrête à la fin de l'étape en cours (le fil relit ``stopped_at_utc`` avant chaque étape)."""
+    timestamp = utc_iso(utcnow(), "stopped_at")
+    with connect() as c:
+        if c.execute("SELECT 1 FROM preparation_jobs WHERE id=?", (job_id,)).fetchone() is None:
+            raise NotFound("Préparation introuvable.")
+        c.execute("UPDATE preparation_jobs SET stopped_at_utc=? WHERE id=? AND stopped_at_utc IS NULL",
+                  (timestamp, job_id))
+        c.execute("""UPDATE preparation_jobs SET status='done', step='stopped', finished_at_utc=?
+                     WHERE id=? AND status='queued'""", (timestamp, job_id))
+        return _document_job_row(c.execute("SELECT * FROM preparation_jobs WHERE id=?", (job_id,)).fetchone())
+
+
+def set_auto_preparations_archived(application_id: int, archived: bool) -> int:
+    """Archive (ou ressort) toutes les préparations automatiques d'une candidature : la page n'en montre qu'une."""
+    with connect() as c:
+        return c.execute(
+            "UPDATE preparation_jobs SET archived_at_utc=? WHERE application_id=? AND origin='auto'",
+            (utc_iso(utcnow(), "archived_at") if archived else None, application_id),
+        ).rowcount
 
 
 def recent_auto_preparations(search_id: int, limit: int = 1000) -> list[dict]:

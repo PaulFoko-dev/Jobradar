@@ -47,7 +47,10 @@ def remember(url: str, resolved: dict[str, str]) -> int:
         data = _load()
         fields = data.setdefault(site, {})
         before = dict(fields)
-        fields.update({_fold(label): key for label, key in resolved.items() if _fold(label) and key})
+        # Jamais une réponse type (answer_N) : son numéro change dès qu'une réponse s'ajoute au profil, et une
+        # association erronée serait ensuite reprise sans contrôle sur chaque formulaire du site.
+        fields.update({_fold(label): key for label, key in resolved.items()
+                       if _fold(label) and key and not key.startswith("answer_")})
         if len(fields) > MAX_FIELDS_PER_SITE:
             data[site] = dict(list(fields.items())[-MAX_FIELDS_PER_SITE:])
         if data.get(site) == before:
@@ -65,6 +68,8 @@ def apply(url: str, plan: dict, values: dict[str, str]) -> tuple[dict, list[str]
     remaining = []
     for item in plan["interventions"]:
         key = known.get(_fold(item.get("label")))
+        if key and key.startswith("answer_"):
+            key = None  # anciennes associations à une réponse type : ignorées (numérotation instable)
         if key and key in values and item.get("kind") != "sensitive" and item.get("input_kind") not in {
                 "select", "radio", "listbox", "file"}:
             accepted.append({"selector": item["selector"], "value": values[key], "kind": item.get("input_kind") or "text",

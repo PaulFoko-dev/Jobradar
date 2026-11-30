@@ -133,10 +133,42 @@ def test_score_offers_limite_la_description_envoyee(monkeypatch: pytest.MonkeyPa
         return {"results": [{"id": 3}]}
 
     monkeypatch.setattr(ai, "ask_ai", faux_ask)
-    offres = [{"id": 3, "title": "Stage SOC", "description": "x" * 5000}]
+    offres = [{"id": 3, "title": "Stage SOC", "description": "x" * 7000}]
 
-    assert ai.score_offers({}, offres) == [{"id": 3}]
+    assert ai.score_offers({}, offres, candidate={}) == [{"id": 3}]
     assert appel["task"] == "scoring"
-    assert "x" * 4000 in appel["prompt"]
-    assert "x" * 4001 not in appel["prompt"]
+    assert "x" * 6000 in appel["prompt"]
+    assert "x" * 6001 not in appel["prompt"]
     assert appel["schema"] is ai.SCORING_SCHEMA
+
+
+def test_codex_error_echoing_the_prompt_is_not_mistaken_for_a_quota(monkeypatch: pytest.MonkeyPatch) -> None:
+    import subprocess
+
+    prompt = "OFFRES :\nCandidature limitée : rate limit de 3 entretiens par crédit\nfin"
+    echo = subprocess.CompletedProcess([], 1, stdout="", stderr="ERROR: invalid schema\n" + prompt)
+    monkeypatch.setattr(ai, "_run", lambda *a, **k: echo)
+    monkeypatch.setattr(ai, "_bin", lambda name: name)
+    with pytest.raises(ai.AIError) as raised:
+        ai._ask_codex(prompt, {"type": "object", "properties": {}}, "", {"codex_bin": "codex", "ai_timeout_s": 5})
+    assert not isinstance(raised.value, ai.QuotaError)
+    assert "invalid schema" in str(raised.value) and "rate limit" not in str(raised.value)
+
+
+def test_claude_session_limit_is_a_quota_error() -> None:
+    with pytest.raises(ai.QuotaError):
+        ai._fail("Erreur Claude Code : You've hit your session limit · resets 2:10am (Europe/Paris)")
+
+
+def test_codex_error_message_shows_the_error_line_not_the_banner(monkeypatch: pytest.MonkeyPatch) -> None:
+    import subprocess
+
+    banner = ("OpenAI Codex v0.144.6\n--------\nmodel: gpt\n--------\nuser\n"
+              "ERROR: You've hit your usage limit. Try again at Nov 30th, 2026 2:14 AM.\n"
+              "ERROR: You've hit your usage limit. Try again at Nov 30th, 2026 2:14 AM.\n")
+    monkeypatch.setattr(ai, "_run", lambda *a, **k: subprocess.CompletedProcess([], 1, stdout="", stderr=banner))
+    monkeypatch.setattr(ai, "_bin", lambda name: name)
+    with pytest.raises(ai.QuotaError) as raised:
+        ai._ask_codex("prompt", {"type": "object", "properties": {}}, "", {"codex_bin": "codex", "ai_timeout_s": 5})
+    assert "2:14 AM" in str(raised.value) and "OpenAI Codex v0" not in str(raised.value)
+    assert str(raised.value).count("usage limit") == 1

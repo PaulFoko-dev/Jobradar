@@ -35,7 +35,9 @@
           ? `<select data-field-index="${index}" required><option value="">Choisir…</option>${field.options.map(option => `<option value="${esc(option)}">${esc(option)}</option>`).join("")}</select>`
           : field.input_kind === "checkbox"
             ? `<select data-field-index="${index}" required><option value="">Choisir…</option><option value="true">Oui</option><option value="false">Non</option></select>`
-            : `<textarea data-field-index="${index}" maxlength="2000" required placeholder="Écris ta réponse…"></textarea>`}</label>`).join("")}
+            : `<textarea data-field-index="${index}" maxlength="${Math.min(field.maxlength || 2000, 2000)}" required placeholder="Écris ta réponse…"></textarea>
+              ${field.kind !== "sensitive" && ["text", "textarea"].includes(field.input_kind)
+                ? `<button class="btn sm" type="button" data-suggest-field="${index}">Proposer une réponse (IA)</button>` : ""}`}</label>`).join("")}
       <button class="btn primary sm" type="submit">Enregistrer et reprendre</button></form>`;
   }
 
@@ -195,6 +197,31 @@
         button.disabled = false;
         button.textContent = "Enregistrer et reprendre";
       } finally { busy = false; }
+    });
+    // Brouillon rédigé par l'IA à partir de l'offre, du profil et de la lettre : relu et modifiable avant envoi.
+    document.querySelectorAll("[data-suggest-field]").forEach(button => button.onclick = async () => {
+      if (busy) return;
+      const form = button.closest("[data-answer-attempt]");
+      const attempt = attempts.find(item => item.id === Number(form?.dataset.answerAttempt));
+      const field = attempt?.intervention?.fields?.[Number(button.dataset.suggestField)];
+      const control = form?.querySelector(`[data-field-index="${button.dataset.suggestField}"]`);
+      if (!field || !control) return;
+      busy = true;
+      button.disabled = true;
+      button.textContent = "Rédaction…";
+      try {
+        const suggestion = await api(`/api/application-attempts/${attempt.id}/suggest`,
+          { method: "POST", body: { selector: field.selector } });
+        control.value = suggestion.value;
+        control.focus();
+        toast("Réponse proposée : relis-la avant d'enregistrer");
+      } catch (error) {
+        document.querySelector("[data-apply-error]").textContent = error.message;
+      } finally {
+        busy = false;
+        button.disabled = false;
+        button.textContent = "Proposer une réponse (IA)";
+      }
     });
     document.querySelectorAll("[data-cancel-attempt]").forEach(button => button.onclick = async () => {
       if (busy) return;

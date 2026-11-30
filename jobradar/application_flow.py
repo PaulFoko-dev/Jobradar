@@ -61,11 +61,41 @@ def save_preferences(*, mode: str, include_letter: bool, review_policy: str = "f
     return value
 
 
+_AGGREGATORS = ("hellowork", "jobteaser", "apec", "glassdoor", "jooble", "monster")
+
+
+def _form_url(application: dict) -> str:
+    """Lien du formulaire : celui de l'annonce, sauf une annonce LinkedIn ou Indeed (réservées au mode manuel) qui a
+    aussi été vue ailleurs. Le robot passe alors par ce lien : candidature directe d'abord, puis site carrières de
+    l'employeur (Workday, Greenhouse…), puis autres sites d'annonces."""
+    url = str(application.get("url") or "").strip()
+    if not url or provider_for(url) not in MANUAL_ONLY_HOSTS:
+        return url
+    try:
+        links = tailoring._snapshot(application["id"]).get("links") or []
+    except Exception:  # instantané illisible : on garde l'annonce d'origine
+        return url
+    candidates = []
+    for index, link in enumerate(links):
+        other = str((link or {}).get("url") or "").strip() if isinstance(link, dict) else ""
+        try:
+            provider = provider_for(other) if other else "linkedin"
+        except ValueError:
+            continue
+        if provider in MANUAL_ONLY_HOSTS:
+            continue
+        host = (urlsplit(other).hostname or "").lower()
+        aggregator = provider == "welcometothejungle" or any(name in host for name in _AGGREGATORS)
+        candidates.append((not link.get("apply"), provider == "generic" and aggregator, aggregator, index, other))
+    return min(candidates)[-1] if candidates else url
+
+
 def options(application_id: int) -> dict:
     application = db.get_application(application_id)
-    url = str(application.get("url") or "").strip()
-    if not url:
+    if not str(application.get("url") or "").strip():
         raise ValueError("Cette candidature n'a pas de lien vers un formulaire.")
+    url = _form_url(application)
+    application = application | {"url": url}
     provider = provider_for(url)
     documents = db.list_documents(application_id)
     candidates = [item for item in documents if item["status"] == "pret" and item.get("ats", {}).get("ready") is True]
@@ -345,6 +375,28 @@ def answer_fields(attempt_id: int, answers: list[dict]) -> dict:
     from . import application_queue
     application_queue.wake()
     return attempt
+
+
+def suggest_answer(attempt_id: int, selector: str) -> dict:
+    """Propose une réponse rédigée par l'IA à une question ouverte en attente ; rien n'est enregistré."""
+    current = db.get_application_attempt(attempt_id)
+    intervention = current.get("intervention") or {}
+    if current["status"] != "needs_user" or intervention.get("kind") != "missing_fields":
+        raise db.Conflict("Cette session n'attend pas de réponse à un champ.")
+    field = next((item for item in intervention.get("fields") or [] if item.get("selector") == selector), None)
+    if field is None:
+        raise ValueError("La question ne correspond pas à un champ demandé.")
+    if field.get("kind") == "sensitive" or field.get("input_kind") not in {"text", "textarea"}:
+        raise ValueError("L'IA ne répond qu'aux questions ouvertes non sensibles.")
+    application = db.get_application(current["application_id"])
+    paragraphs: list[str] = []
+    if current.get("letter_document_id"):
+        paragraphs = db.get_document(current["letter_document_id"])["composition"].get("paragraphs") or []
+    letter_text = "\n\n".join(item for item in paragraphs if isinstance(item, str))
+    value = application_adapters.motivation_message(
+        profile.load_profile(), db.offer_brief(application["id"]), letter_text, application.get("language") or "fr",
+        field.get("maxlength") or 2_000, field.get("label") or "")
+    return {"selector": selector, "value": value}
 
 
 def confirm_manual_sent(attempt_id: int) -> dict:

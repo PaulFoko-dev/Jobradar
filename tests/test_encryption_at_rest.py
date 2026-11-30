@@ -98,7 +98,7 @@ def test_held_copies_survive_the_robot_session_until_released(vault_on) -> None:
     private_io.release_stale_held(lambda key: key == "tentative-41")  # toujours attendue : gardée
     assert copy.exists()
     again = Path(private_io.hold_plain_copies("tentative-41", {"cv": str(proof / "cv.pdf")})["cv"])
-    assert not copy.parent.exists() and again.exists(), "une reprise remplace l'ancienne copie"
+    assert again == copy and copy.exists(), "une reprise garde la copie que l'onglet ouvert lit encore"
     private_io.release_stale_held(lambda key: False)  # envoyée ou annulée : supprimée
     assert not again.parent.exists()
     orphan = Path(private_io.hold_plain_copies("tentative-42", {"cv": str(proof / "cv.pdf")})["cv"]).parent

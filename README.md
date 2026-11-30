@@ -212,7 +212,9 @@ proposé à un autre client Workday. Les mots de passe restent dans le trousseau
 contournés. La même section règle aussi :
 
 - **l'attente d'une étape à faire toi-même** (connexion, création de compte, captcha, code reçu par e-mail) : 10 minutes
-  par défaut, de 1 à 60. JobRadar reprend seul dès que c'est fait, sinon il met la candidature de côté et passe à la suivante ;
+  par défaut, de 1 à 60. Cette attente ne bloque pas la file : après quelques secondes, la candidature repasse en fin
+  de file (onglet laissé ouvert) et le robot traite les offres suivantes. Il revient la vérifier à son tour et reprend
+  seul dès que c'est fait ; passé ce délai total, elle est mise de côté avec un bouton « Reprendre » ;
 - **la création automatique des comptes** demandés par certains sites (Workday…), désactivée par défaut : ton e-mail, un
   mot de passe fort généré et rangé pour ce seul domaine, les conditions du compte acceptées (jamais une newsletter) ;
 - **« Continuer avec Google »**, activé par défaut : le compte Google connecté dans le navigateur de JobRadar est utilisé

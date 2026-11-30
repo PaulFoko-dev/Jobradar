@@ -690,3 +690,54 @@ def test_letter_closing_does_not_repeat_the_signature(saved_profile):
     kept = tailoring.validate_letter(valid_letter() | {"closing": "Bien à vous"}, saved_profile,
                                      OFFER["analysis"]["cv_keywords"], OFFER)
     assert kept["closing"] == "Bien à vous"
+
+
+# ---------------------------------------------------------------- couverture des mots-clés de l'offre
+
+def test_keyword_coverage_counts_only_keywords_the_profile_proves(saved_profile):
+    coverage = tailoring.keyword_coverage(valid_composition(), saved_profile, ["Splunk", "Sentinel", "Kubernetes"])
+    assert coverage["present"] == ["Splunk"]
+    assert coverage["rate"] == 100
+    # absent du profil (Sentinel) ou déclaré inconnu (Kubernetes) : jamais ajouté, seulement signalé
+    assert coverage["not_in_profile"] == ["Sentinel", "Kubernetes"]
+    assert "ajoute-les au profil" in tailoring.coverage_note(coverage)
+
+
+def test_missing_profile_skill_is_added_without_calling_the_ai(saved_profile, monkeypatch):
+    monkeypatch.setattr(ai, "ask_ai", lambda *_a, **_k: pytest.fail("aucun appel IA attendu"))
+    composition = valid_composition()
+    composition["sections"][1]["groups"][0]["skills"] = [{"ref": "skill-1", "text": "Splunk (avancé)"}]
+    done, notes = tailoring.complete_coverage(composition, saved_profile, OFFER, ["Splunk", "Python"])
+    shown = [s["text"] for g in done["sections"][1]["groups"] for s in g["skills"]]
+    assert "Python (notion)" in shown  # niveau du profil conservé
+    assert tailoring.keyword_coverage(done, saved_profile, ["Splunk", "Python"])["rate"] == 100
+    assert any("Python" in note for note in notes)
+
+
+def test_keyword_proven_by_an_item_is_woven_into_one_of_its_bullets(saved_profile, monkeypatch):
+    calls = []
+
+    def fake_ask(prompt, schema, task):
+        calls.append(prompt)
+        return {"bullets": [{"ref": "exp-1-b1", "text": "Qualification de 20 alertes avec Splunk et rapports",
+                             "why": "rapports"}], "summary": ""}
+
+    monkeypatch.setattr(ai, "ask_ai", fake_ask)
+    done, notes = tailoring.complete_coverage(valid_composition(), saved_profile, OFFER, ["Splunk", "rapports"])
+    assert len(calls) == 1 and "rapports" in calls[0]
+    assert done["sections"][0]["items"][0]["bullets"][0]["text"].endswith("et rapports")
+    assert tailoring.keyword_coverage(done, saved_profile, ["Splunk", "rapports"])["rate"] == 100
+
+
+def test_coverage_proposal_that_invents_is_rejected(saved_profile, monkeypatch):
+    def fake_ask(prompt, schema, task):
+        return {"bullets": [{"ref": "exp-1-b1", "text": "Qualification de 20 alertes Splunk, rapports et Kubernetes",
+                             "why": "rapports"}],
+                "summary": "Analyste formée à Sentinel et aux rapports."}
+
+    monkeypatch.setattr(ai, "ask_ai", fake_ask)
+    original = valid_composition()
+    done, _ = tailoring.complete_coverage(original, saved_profile, OFFER, ["Splunk", "rapports", "Sentinel"])
+    # Kubernetes (inconnu) dans la puce, Sentinel (absent du profil) dans l'accroche : rien n'est repris
+    assert done["sections"][0]["items"][0]["bullets"][0]["text"] == "Qualification de 20 alertes avec Splunk"
+    assert done["summary"] == original["summary"]

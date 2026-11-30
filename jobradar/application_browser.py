@@ -36,7 +36,10 @@ from . import (
     tailoring,
 )
 
-CONFIRMATION_WORDS = ("thank you", "application received", "candidature reçue", "merci pour votre candidature")
+CONFIRMATION_WORDS = ("thank you", "application received", "candidature reçue", "merci pour votre candidature",
+                      # HelloWork : bandeau « Félicitations ! Votre candidature … a bien été transmise »
+                      "a bien été transmise", "candidature a été transmise", "candidature envoyée",
+                      "candidature a bien été envoyée", "application has been submitted", "application submitted")
 CONFIRMATION_URL_WORDS = ("thank-you", "thank_you", "confirmation", "application-submitted", "success")
 BLOCK_WORDS = ("captcha", "verify you are human", "connexion", "sign in", "log in", "verification code")
 HUMAN_CHECK_WORDS = ("verify you are human", "verifiez que vous etes humain", "je ne suis pas un robot",
@@ -47,7 +50,8 @@ VALIDATION_SELECTORS = ('[aria-invalid="true"]', '[role="alert"]', '.field-error
 SUBMIT_SELECTORS = {
     "greenhouse": ("#submit_app", "button[type=submit]", "input[type=submit]"),
     "lever": ("button[type=submit]", ".postings-btn-submit"),
-    "smartrecruiters": ("button[type=submit]", "button[data-test=submit-application]"),
+    "smartrecruiters": ("button[type=submit]", "button[data-test=submit-application]",
+                        '[data-test="footer-submit"] button'),
     "workday": ("button[data-automation-id=bottom-navigation-next-button]", "button[type=submit]"),
     "welcometothejungle": ("button[type=submit]", "input[type=submit]", "button[data-testid*=submit]"),
     "generic": ("button[type=submit]", "input[type=submit]"),
@@ -304,7 +308,8 @@ def _held_copies_needed(key: str) -> bool:
         attempt = db.get_application_attempt(int(key.rsplit("-", 1)[1]))
     except Exception:  # noqa: BLE001 - tentative introuvable : plus rien à garder
         return False
-    return attempt["status"] in {"needs_user", "running"}
+    return attempt["status"] in {"needs_user", "running"} or (attempt["status"] == "queued"
+                                                                and _rotating(attempt) is not None)
 
 
 def close_persistent_browser() -> None:
@@ -340,6 +345,11 @@ def _selected_files(attempt: dict) -> dict[str, str]:
 
 def _retag(root, plan: dict) -> None:
     """Repose les repères des champs sans nom, effacés si le site a reconstruit le formulaire."""
+    if any("data-jobradar-shadow" in item["selector"] for item in plan["values"]):
+        try:
+            root.evaluate(SHADOW_FIELDS_JS)
+        except PlaywrightError:
+            pass
     if not any("data-jobradar-field" in item["selector"] for item in plan["values"]):
         return
     try:
@@ -395,7 +405,7 @@ def _paste_resume(plan: dict, files: dict) -> dict:
 
 
 NEXT_LABELS = re.compile(
-    r"^\s*(next|suivant|continuer|continue|save (?:and|&) continue|étape suivante|"
+    r"^\s*(next|suivant|continuer(?: ma candidature)?|continue|save (?:and|&) continue|étape suivante|"
     r"(?:sauvegarder|enregistrer|valider) et continuer|(?:sauvegarder|enregistrer|valider) et passer à l'étape suivante)"
     r"\s*$", re.I)
 
@@ -482,18 +492,79 @@ FILL_ORDER = {"select": 0, "listbox": 0, "radio": 1}  # une liste (pays…) peut
 
 COMBOBOX_JS = """el => el.getAttribute('role') === 'combobox'
   || ['list', 'both'].includes(el.getAttribute('aria-autocomplete'))
-  || el.getAttribute('aria-haspopup') === 'listbox'"""
-VISIBLE_OPTIONS_JS = """el => {
+  || el.getAttribute('aria-haspopup') === 'listbox'
+  || el.getAttribute('data-uxi-widget-type') === 'selectinput'"""
+OPTION_TEXT_JS = r"""
+  // Texte projeté par un <slot> (SmartRecruiters « spl-select-option ») : porté par l'hôte, pas par l'option.
+  const textOf = option => {
+    let text = (option.innerText || '').trim();
+    for (let node = option, depth = 0; !text && node && depth < 3; depth++) {
+      const root = node.getRootNode();
+      node = root && root.host ? root.host : null;
+      text = node ? (node.innerText || '').trim() : '';
+    }
+    return text;
+  };
+  const deepAll = (selector, root = document, found = []) => {
+    found.push(...root.querySelectorAll(selector));
+    for (const node of root.querySelectorAll('*')) if (node.shadowRoot) deepAll(selector, node.shadowRoot, found);
+    return found;
+  };
+"""
+VISIBLE_OPTIONS_JS = """el => {""" + OPTION_TEXT_JS + """
+  // Options aussi dans les shadow roots (suggestions de ville SmartRecruiters « spl-autocomplete »).
   const id = el.getAttribute('aria-controls') || el.getAttribute('aria-owns');
-  const scope = (id && document.getElementById(id)) || document;
-  return [...scope.querySelectorAll('[role=option]')]
-    .filter(option => option.getClientRects().length > 0)
-    .map(option => option.innerText.trim()).filter(Boolean).slice(0, 200);
+  const home = el.getRootNode();
+  const scope = (id && ((home.getElementById && home.getElementById(id)) || document.getElementById(id))) || null;
+  // Workday : résultats de recherche en data-automation-id="promptOption" (pas toujours role=option).
+  return [...new Set([...(scope ? scope.querySelectorAll('[role=option]') : deepAll('[role=option]')),
+                      ...document.querySelectorAll('[data-automation-id=promptOption]')])]
+    .filter(option => option.getClientRects().length > 0
+      && !option.closest('[data-automation-id=selectedItemList]'))  // pastille déjà choisie d'un autre champ
+    .map(textOf).filter(Boolean).slice(0, 200);
 }"""
 CHOSEN_SHOWN_JS = """(el, chosen) => { let node = el;
   for (let depth = 0; node && depth < 4; depth++, node = node.parentElement) {
     if ((node.innerText || '').includes(chosen)) return true; }
   return (el.value || '').includes(chosen); }"""
+
+
+WORKDAY_SELECTED_JS = """el => { const box = el.closest('[data-automation-id=multiSelectContainer]');
+  const count = box && box.querySelector('[data-automation-id=promptAriaInstruction]');
+  return !!count && /^\\s*[1-9]\\d*\\s+items?\\s+selected/i.test(count.textContent || ''); }"""
+CLICK_OPTION_JS = """(chosen) => {""" + OPTION_TEXT_JS + """
+  const option = deepAll('[role=option]').find(el => el.getClientRects().length > 0 && textOf(el) === chosen);
+  if (!option) return false;
+  option.scrollIntoView({block: 'nearest'});
+  option.click();
+  return true;
+}"""
+LIST_LIKE_JS = r"""() => {
+  const all = [];
+  const walk = root => { for (const el of root.querySelectorAll('*')) { all.push(el); if (el.shadowRoot) walk(el.shadowRoot); } };
+  walk(document);
+  return all.filter(el => el.getClientRects().length > 0 && (el.getAttribute('role')
+      || /prompt|popup|list|leaf|option|menu|tree|suggest/i.test(el.getAttribute('data-automation-id') || '')
+      || /option|item|suggest|dropdown|listbox/i.test(el.tagName)))
+    .filter(el => !el.closest('[data-automation-id=selectedItemList]')
+      && !['button', 'link', 'img', 'presentation', 'none', 'group', 'region', 'navigation', 'banner', 'main',
+           'contentinfo', 'heading', 'dialog', 'alert', 'status', 'textbox'].includes(el.getAttribute('role') || ''))
+    .slice(0, 40).map(el => [el.tagName.toLowerCase(), el.getAttribute('role') || '',
+      el.getAttribute('data-automation-id') || '', (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 50)]);
+}"""
+TEXT_HITS_JS = r"""(value) => {
+  const wanted = value.toLowerCase();
+  const hits = [...document.querySelectorAll('body *')].filter(el => el.children.length === 0
+    && el.getClientRects().length > 0 && el.tagName !== 'INPUT'
+    && /no items|no results|aucun|linkedin|job board|social|website|source/i.test(el.textContent || '')
+    || (el.textContent || '').toLowerCase().includes(wanted) && el.children.length === 0);
+  const path = el => { const out = []; for (let node = el; node && node !== document.body && out.length < 5; node = node.parentElement)
+    out.push(node.tagName.toLowerCase() + (node.getAttribute('data-automation-id') ? '@' + node.getAttribute('data-automation-id') : '')
+      + (node.getAttribute('role') ? '[' + node.getAttribute('role') + ']' : '')); return out.join('<'); };
+  return hits.slice(0, 15).map(el => ['texte', path(el), (el.textContent || '').trim().slice(0, 60)]);
+}"""
+SEARCH_PROMPT_JS = """el => el.getAttribute('data-uxi-widget-type') === 'selectinput'
+  || (el.getAttribute('enterkeyhint') === 'search' && !!el.closest('[data-automation-id=multiSelectContainer]'))"""
 
 
 def _is_combobox(locator) -> bool:
@@ -509,8 +580,10 @@ def best_option(value: str, options: list[str]) -> str | None:
     if not wanted:
         return None
     folded = [(application_adapters._fold(option), option) for option in options]
-    for test in (lambda f: f == wanted, lambda f: f.startswith(wanted)):
-        found = [option for f, option in folded if test(f)]
+    head = {option: application_adapters._fold(re.split(r"[,(]", option, maxsplit=1)[0]) for option in options}
+    # « Meaux, Île-de-France, France » avant « Meaux-la-Montagne » : la partie avant la virgule est la valeur.
+    for test in (lambda f, o: f == wanted, lambda f, o: head[o] == wanted, lambda f, o: f.startswith(wanted)):
+        found = [option for f, option in folded if test(f, option)]
         if found:
             return min(found, key=len)
     return None
@@ -519,21 +592,62 @@ def best_option(value: str, options: list[str]) -> str | None:
 def _choose_combobox_option(locator, value: str) -> str | None:
     """Fait apparaître les options (saisie, sinon frappe lente) et clique celle qui correspond à la valeur."""
     page = locator.page
+    # Recherche Workday (« How Did You Hear About Us? ») : les résultats n'apparaissent qu'après Entrée,
+    # y compris ceux rangés sous une catégorie (« Job Board » › « LinkedIn »). Workday redessine le champ après
+    # la saisie : la lecture est retentée, et une page Workday suffit en dernier recours.
+    search = False
+    for _ in range(2):
+        try:
+            search = bool(locator.evaluate(SEARCH_PROMPT_JS))
+            break
+        except PlaywrightError:
+            page.wait_for_timeout(300)
+    search = search or "myworkdayjobs" in page.url
     for attempt in range(2):
-        if attempt:
+        if search:
+            # Workday ne charge sa liste que sur un vrai clic : cliquer, laisser charger, taper, puis Entrée.
+            try:
+                locator.click(timeout=5_000)
+                page.wait_for_timeout(1_500)
+                locator.fill("")
+            except PlaywrightError:
+                pass
+            locator.press_sequentially(value, delay=60)
+            locator.press("Enter")
+        elif attempt:
             locator.fill("")
             locator.press_sequentially(value, delay=40)
-        deadline = time.monotonic() + 3
+        deadline = time.monotonic() + (8 if search else 3)
         options: list[str] = []
+        clicked_search = False
         while time.monotonic() < deadline and not options:
             options = locator.evaluate(VISIBLE_OPTIONS_JS)
             if not options:
+                if search and not clicked_search and time.monotonic() > deadline - 5:
+                    clicked_search = True  # loupe à côté du champ : lance la recherche quand Entrée ne suffit pas
+                    try:
+                        locator.locator("xpath=ancestor::*[@data-automation-id='multiSelectContainer'][1]"
+                                        "//*[@data-automation-id='promptSearchButton']").first.click(timeout=2_000)
+                    except PlaywrightError:
+                        pass
                 page.wait_for_timeout(200)
         chosen = best_option(value, options)
         if chosen:
-            page.get_by_role("option", name=chosen, exact=True).first.click(timeout=5_000)
+            target = page.get_by_role("option", name=chosen, exact=True).first
+            if not target.count():
+                target = page.locator("[data-automation-id=promptOption]").filter(has_text=chosen).first
+            if target.count():
+                target.click(timeout=5_000)
+            elif not page.evaluate(CLICK_OPTION_JS, chosen):
+                return None
             page.wait_for_timeout(300)
             return chosen
+    try:
+        seen = page.evaluate(LIST_LIKE_JS) + page.evaluate(TEXT_HITS_JS, value)
+    except PlaywrightError:
+        seen = []
+    LOGGER.warning("Liste à recherche%s : aucune option pour « %s ». Éléments de liste visibles : %s",
+                   " (Workday)" if search else "", value, seen)
     return None
 
 
@@ -749,6 +863,12 @@ def _choose_select2_option(page, select, value: str) -> str | None:
         _close_select2(page, select)
 
 
+MARK_ROBOT_FILL_JS = """el => {
+  let h = 5381; for (const c of (el.value || '')) h = ((h * 33) ^ c.codePointAt(0)) >>> 0;
+  el.setAttribute('data-jobradar-filled', String(h));
+}"""
+
+
 def _fill(root, plan: dict) -> list[dict]:
     """Remplit ce qui est possible sans laisser un widget instable arrêter toute la session.
 
@@ -761,7 +881,7 @@ def _fill(root, plan: dict) -> list[dict]:
         locator = root.locator(item["selector"]).first
         try:
             if item["kind"] == "file":
-                locator.set_input_files(item["value"])
+                _set_file(getattr(root, "page", root), locator, item["value"])
             elif item["kind"] == "checkbox":
                 locator.set_checked(bool(item["value"]), timeout=5_000)
             elif item["kind"] == "select" and _is_select2(locator):
@@ -783,6 +903,9 @@ def _fill(root, plan: dict) -> list[dict]:
                 root.get_by_label(item["value"], exact=True).check()
             else:
                 locator.fill(item["value"])
+                # Empreinte (jamais la valeur, le DOM part dans les preuves) de ce que le robot a écrit : l'IA
+                # pourra corriger ce champ à une reprise tant que personne d'autre ne l'a modifié.
+                locator.evaluate(MARK_ROBOT_FILL_JS)
                 if item["kind"] == "text" and _is_combobox(locator):
                     # Liste à recherche (Workday, react-select) : taper ne suffit pas, il faut choisir l'option.
                     chosen = _choose_combobox_option(locator, str(item["value"]))
@@ -804,12 +927,87 @@ def _fill(root, plan: dict) -> list[dict]:
     return issues
 
 
+def _set_file(page, locator, path: str) -> None:
+    """Dépose un fichier comme une personne : clic sur le champ, puis réponse à la fenêtre de choix de fichier.
+
+    Certains widgets ne s'initialisent qu'au clic (Yello/EY : « Jasny fileupload ») : un fichier posé directement
+    dans le champ y figure, mais le site l'ignore (aucun nom affiché, rien de transmis). Champ caché, ou clic sans
+    fenêtre de choix : dépôt direct dans le champ, comme avant.
+    """
+    try:
+        if locator.is_visible():
+            with page.expect_file_chooser(timeout=3_000) as chooser:
+                locator.click(timeout=3_000)
+            chooser.value.set_files(path)
+            return
+    except PlaywrightError:
+        pass
+    locator.set_input_files(path)
+
+
+def _content(page) -> str:
+    """HTML de la page, relu après la fin d'une navigation en cours plutôt qu'en échec."""
+    return application_supervisor.settled(page, page.content)
+
+
+RESUME_DROPZONES = ('[data-test="resume-upload"]', 'oc-resume-upload spl-dropzone',
+                    '[data-test*="resume-upload"]',
+                    '[data-test*="resume"]:not([data-test*="apply-with"]):not([data-test*="preview"])'
+                    ':not([data-test*="delete"]):not([data-test*="remove"])',
+                    # SuccessFactors (Alstom…) : le « + » du champ CV ouvre un menu « Upload from Device » qui crée
+                    # alors seulement son champ fichier.
+                    '.attachmentField:has(.rcmFormFieldLabel:text-matches("CV|resume", "i")) '
+                    '[role=button].addAttachments:visible')
+
+
+RESUME_ATTACHED = ('[data-test*="resume-preview"], [data-test*="resume-delete"], [data-test*="resume-remove"], '
+                   '.attachmentField:has(.rcmFormFieldLabel:text-matches("CV|resume", "i")) .attachmentItem')
+
+
+def _resume_already_attached(page) -> bool:
+    """Un CV figure déjà dans le formulaire (champ fichier rempli, aperçu ou bouton de suppression du CV)."""
+    try:
+        if page.evaluate("() => [...document.querySelectorAll('input[type=file]')]"
+                         ".some(input => input.files && input.files.length > 0)"):
+            return True
+        return page.locator(RESUME_ATTACHED).count() > 0
+    except PlaywrightError:
+        return False
+
+
+def _upload_through_chooser(page, cv: str) -> str | None:
+    """Zone de dépôt sans champ fichier accessible (SmartRecruiters : composant web qui crée son <input> au clic) :
+    on clique comme une personne et on remet le CV à la fenêtre de choix de fichier, interceptée par Playwright.
+    Jamais la zone de pré-remplissage « apply with resume », qui réécrirait les champs déjà remplis."""
+    for selector in RESUME_DROPZONES:
+        target = page.locator(selector).first
+        try:
+            if not target.count() or not target.is_visible():
+                continue
+            before = page.locator('input[type="file"]').count()
+            try:
+                with page.expect_file_chooser(timeout=5_000) as chooser:
+                    target.click(timeout=5_000)
+                chooser.value.set_files(cv)
+            except PlaywrightError:
+                # Pas de fenêtre de choix : le clic a pu révéler le champ fichier (menu SuccessFactors).
+                revealed = page.locator('input[type="file"]')
+                if revealed.count() <= before:
+                    continue
+                revealed.last.set_input_files(cv)
+            _settle(page)
+            return selector
+        except PlaywrightError:
+            continue
+    return None
+
+
 def _rule_apply_link(page, followed: set[str]) -> str | None:
     """Lien « Postuler » repéré par les règles, absolu, jamais suivi deux fois ni vers LinkedIn/Indeed."""
     from . import application_flow  # évite une dépendance circulaire au chargement
 
     try:
-        link = application_adapters.find_apply_link(page.content())
+        link = application_adapters.find_apply_link(_content(page))
     except PlaywrightError:
         return None
     if not link:
@@ -827,6 +1025,69 @@ def _button_text(button) -> str:
         return " ".join((button.inner_text(timeout=1_000) or button.get_attribute("value") or "").split())
     except PlaywrightError:
         return ""
+
+
+FINAL_BUTTON_WORDS = ("envoyer", "soumettre", "postuler", "candidater", "submit", "send", "apply", "terminer",
+                      "finish", "valider ma candidature", "confirmer ma candidature")
+
+
+def _is_final_button(button) -> bool:
+    """Libellé d'envoi définitif (« Envoyer ma candidature », « Submit ») : jamais cliqué comme une étape."""
+    text = application_adapters._fold(_button_text(button))
+    return bool(text) and not NEXT_LABELS.match(_button_text(button)) and any(
+        word in text for word in FINAL_BUTTON_WORDS)
+
+
+SUBMIT_LABEL_RE = re.compile(r"^\s*(envoyer|soumettre|submit|send|postuler|apply)\b", re.I)
+# Hors du formulaire, « Postuler » / « Apply » est l'appel à l'action de l'annonce, pas l'envoi.
+PAGE_SUBMIT_LABEL_RE = re.compile(r"^\s*(envoyer|soumettre|submit)\b", re.I)
+
+
+def _labelled_submit(form, pattern: re.Pattern = SUBMIT_LABEL_RE):
+    """Unique bouton visible du formulaire dont le libellé est un envoi (« Envoyer », « Submit application ») ;
+    le rôle et le nom accessible traversent les shadow roots. Plusieurs candidats : aucun, par prudence."""
+    try:
+        buttons = form.get_by_role("button", name=pattern)
+        visible = [buttons.nth(index) for index in range(min(buttons.count(), 10)) if buttons.nth(index).is_visible()]
+    except PlaywrightError:
+        return None
+    return visible[0] if len(visible) == 1 else None
+
+
+DEEP_ERRORS_JS = r"""() => {
+  const all = [];
+  const walk = root => { for (const el of root.querySelectorAll('*')) { all.push(el); if (el.shadowRoot) walk(el.shadowRoot); } };
+  walk(document);
+  const clip = text => (text || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+  const texts = all.filter(el => el.getClientRects().length > 0 && (el.getAttribute('role') === 'alert'
+      || el.getAttribute('aria-live') === 'assertive' || /error|erreur|danger/i.test(el.className || '')
+      || /error/i.test(el.tagName) || /error/i.test(el.getAttribute('data-test') || '')))
+    .map(el => clip(el.innerText || el.textContent)).filter(text => text && text.length < 200);
+  // Champs que l'application juge invalides (Angular « ng-invalid », aria-invalid), même affichés remplis.
+  // Champs affichés seulement : un contrôle masqué toujours « ng-invalid » ne prouve aucun refus.
+  const invalid = all.filter(el => el.getClientRects().length > 0
+      && ((typeof el.className === 'string' && /\bng-invalid\b/.test(el.className)
+      && !/^(FORM|OC-ONECLICK-FORM)$/.test(el.tagName)) || el.getAttribute('aria-invalid') === 'true'))
+    .map(el => 'invalide : ' + el.tagName.toLowerCase() + ' ' + clip(el.getAttribute('label') || el.getAttribute('aria-label')
+      || el.getAttribute('formcontrolname') || el.getAttribute('data-test') || el.getAttribute('name') || ''));
+  const submit = all.find(el => el.getAttribute && el.getAttribute('data-test') === 'footer-submit');
+  const state = submit ? ['bouton : ' + (submit.hasAttribute('disabled') || submit.getAttribute('aria-disabled') === 'true'
+      || [...(submit.shadowRoot ? submit.shadowRoot.querySelectorAll('button') : []), ...submit.querySelectorAll('button')]
+        .some(b => b.disabled) ? 'désactivé' : 'actif')] : [];
+  return [...new Set([...texts, ...invalid, ...state])].slice(0, 25);
+}"""
+
+
+MISSING_QUESTIONS_JS = r"""() => {
+  // Questions marquées invalides après le clic : leur libellé (souvent masqué visuellement, Welcome to the Jungle).
+  const clip = text => (text || '').replace(/\s+/g, ' ').trim().slice(0, 160);
+  return [...document.querySelectorAll('[aria-invalid="true"]')].map(el => {
+    const ids = (el.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean);
+    const byIds = ids.map(id => document.getElementById(id)).filter(Boolean).map(node => node.textContent).join(' ');
+    const label = (el.id && document.querySelector(`label[for="${CSS.escape(el.id)}"]`)) || null;
+    return clip(byIds || (label && label.textContent) || el.getAttribute('aria-label') || el.getAttribute('name'));
+  }).filter(Boolean).slice(0, 15);
+}"""
 
 
 def _is_step_button(button) -> bool:
@@ -956,8 +1217,8 @@ def _verify_filled(root, plan: dict) -> list[dict]:
                 actual = root.get_by_label(str(item["value"]), exact=True).is_checked() if chosen.count() else False
             else:
                 actual = locator.input_value()
-                if actual != str(item["value"]) and item.get("chosen") and locator.evaluate(
-                        CHOSEN_SHOWN_JS, item["chosen"]):
+                if actual != str(item["value"]) and item.get("chosen") and (
+                        locator.evaluate(CHOSEN_SHOWN_JS, item["chosen"]) or locator.evaluate(WORKDAY_SELECTED_JS)):
                     actual = str(item["value"])  # liste à recherche : l'option choisie s'affiche à côté du champ
         except PlaywrightError:
             issues.append({"label": item["label"], "reason": "champ devenu inaccessible"})
@@ -1013,8 +1274,28 @@ CONFIRMATION_PHRASES = (
     "we have received your application", "we ve received your application", "your application has been submitted",
     "your application has been received", "application submitted", "application received",
     "successfully submitted", "thank you for applying", "thanks for applying", "thank you for your application",
-    "votre candidature est en cours de traitement")
+    "votre candidature est en cours de traitement", "thank you for submitting your application",
+    "thank you for submitting")
 CONFIRMATION_WAIT_S = 20
+
+FORM_FIELDS_JS = r"""() => [...document.querySelectorAll('input,select,textarea')].some(el =>
+  !['hidden', 'search', 'submit', 'button'].includes((el.type || '').toLowerCase()) && el.getClientRects().length > 0)"""
+
+
+def _step_was_submission(page) -> bool:
+    """Après un clic d'étape : la page est une confirmation d'envoi (Yello/EY : « Continuer » envoie la candidature).
+
+    Plus strict que ``_confirmed`` : une phrase de remerciement reconnue ET plus aucun champ visible, pour qu'un
+    « Thank you for your interest » en tête d'une étape suivante ne passe jamais pour un envoi.
+    """
+    try:
+        text = page.locator("body").inner_text(timeout=3_000)
+        if page.evaluate(FORM_FIELDS_JS):
+            return False
+    except PlaywrightError:
+        return False
+    folded = application_adapters._fold(text)
+    return any(phrase in folded for phrase in CONFIRMATION_PHRASES)
 
 
 def _form_gone(page, submit) -> bool:
@@ -1221,33 +1502,56 @@ def _create_account(page, supervision) -> bool:
         return False
 
 
-def _wait_for_user(page, attempt: dict, provider: str, supervision, kind: str):
-    """Étape humaine (connexion, compte, captcha, code e-mail) : JobRadar surveille et reprend seul.
+# Étape humaine : bref délai de grâce (redirection automatique, connexion Google), puis la candidature repasse en
+# fin de file et le robot traite l'offre suivante. Elle est revérifiée à son tour, au plus tôt après ce délai.
+HUMAN_GRACE_S = 10
+ROTATION_GRACE_S = 4
+ROTATION_DELAY_S = 45
 
+
+def _rotating(attempt: dict) -> dict | None:
+    """Intervention « étape humaine » d'une candidature remise en fin de file, ``None`` sinon."""
+    intervention = attempt.get("intervention") or {}
+    return intervention if intervention.get("kind") == "waiting_user" and intervention.get("deferred") else None
+
+
+def _wait_for_user(page, attempt: dict, provider: str, supervision, kind: str):
+    """Étape humaine (connexion, compte, captcha, code e-mail) : sans bloquer la file.
+
+    Après un bref délai de grâce, la candidature repasse en fin de file (onglet laissé ouvert) et le robot
+    traite l'offre suivante ; à son tour il revérifie l'onglet et reprend seul si l'étape est faite.
     Renvoie (issue, page) : « ready » (la candidature est de nouveau accessible, éventuellement dans
-    un nouvel onglet), « confirmed » (tu as terminé l'envoi toi-même), « closed » (onglet fermé) ou
-    « timeout » (rien de concluant dans le délai : la candidature est mise de côté, onglet ouvert).
+    un nouvel onglet), « confirmed » (tu as terminé l'envoi toi-même), « closed » (onglet fermé),
+    « deferred » (remise en fin de file) ou « timeout » (attente totale dépassée : mise de côté, onglet ouvert).
     """
     minutes = config.browser_settings()["human_wait_minutes"]
-    deadline = time.monotonic() + minutes * 60
-    if kind in {"login", "account_creation"} and _try_google_sign_in(page, supervision):
-        kind = "login"  # Google a pris le relais : on surveille la suite comme une connexion
-    elif kind == "account_creation" and config.browser_settings().get("auto_accounts") and _create_account(page, supervision):
-        kind = "login"  # la suite (code de vérification, connexion) se poursuit comme une connexion
-    filled = _prefill_known(page, supervision, login=kind == "login") if kind in {"login", "account_creation"} else []
-    message = (f"{HUMAN_STEP_MESSAGES.get(kind, HUMAN_STEP_MESSAGES['login'])[:1].upper()}"
-               f"{HUMAN_STEP_MESSAGES.get(kind, HUMAN_STEP_MESSAGES['login'])[1:]} : JobRadar reprend tout seul "
-               f"dès que c'est fait (attente jusqu'à {minutes} min)."
-               + (f" Déjà rempli pour toi : {', '.join(filled)}." if filled else ""))
+    previous = _rotating(attempt)
+    since = float(previous.get("waiting_since") or time.time()) if previous else time.time()
+    deadline = time.monotonic() + (ROTATION_GRACE_S if previous else HUMAN_GRACE_S)
+    if previous:
+        filled = []  # connexion Google, compte et pré-remplissage déjà tentés au premier passage
+    else:
+        if kind in {"login", "account_creation"} and _try_google_sign_in(page, supervision):
+            kind = "login"  # Google a pris le relais : on surveille la suite comme une connexion
+        elif kind == "account_creation" and config.browser_settings().get("auto_accounts") and _create_account(page, supervision):
+            kind = "login"  # la suite (code de vérification, connexion) se poursuit comme une connexion
+        filled = _prefill_known(page, supervision, login=kind == "login") if kind in {"login", "account_creation"} else []
+    step = HUMAN_STEP_MESSAGES.get(kind, HUMAN_STEP_MESSAGES["login"])
+    message = (previous.get("message") if previous else None) or (
+        f"{step[:1].upper()}{step[1:]} : JobRadar passe aux offres suivantes et reprend celle-ci tout seul dès que "
+        f"c'est fait (attente jusqu'à {minutes} min)." + (f" Déjà rempli pour toi : {', '.join(filled)}." if filled else ""))
     _claim_tab(page, attempt)
-    notifications.application_intervention(attempt, {"kind": "waiting_user", "message": message,
-                                                     "action": "open_browser"})
-    supervision.journal.waiting(message, time.time() + minutes * 60)
+    if not previous:
+        notifications.application_intervention(attempt, {"kind": "waiting_user", "message": message,
+                                                         "action": "open_browser"})
+        supervision.journal.waiting(message, since + minutes * 60)
     context = page.context
     domains = {_base_domain(page.url), _base_domain(attempt["target_url"])}
     known = {tab for tab in context.pages if tab is not page}  # onglets à toi (messagerie…) : ignorés
     seen: dict = {}  # onglet -> [empreinte de départ, dernière empreinte, relevés stables]
-    started, last_mail_check, used_verifications = datetime.now(timezone.utc) - timedelta(minutes=2), 0.0, set()
+    started = datetime.fromtimestamp(since, timezone.utc) - timedelta(minutes=2)
+    last_mail_check, used_verifications = 0.0, set()
+    outcome = None
     try:
         while time.monotonic() < deadline:
             if kind in {"login", "account_creation"} and time.monotonic() - last_mail_check > 20:
@@ -1286,10 +1590,27 @@ def _wait_for_user(page, attempt: dict, provider: str, supervision, kind: str):
                     _prefill_known(tab, supervision)
                     continue
                 _claim_tab(tab, attempt)
+                outcome = verdict
                 return verdict, tab
-        return "timeout", page
+        if time.time() - since >= minutes * 60:
+            outcome = "timeout"
+            return "timeout", page
+        outcome = "deferred"
+        _defer(attempt, page, message, since, kind)
+        supervision.journal.note(f"Étape humaine pas encore faite : candidature remise en fin de file, nouvel essai "
+                                 f"dans {ROTATION_DELAY_S} s au plus tôt. Le robot passe à l'offre suivante.")
+        return "deferred", page
     finally:
-        supervision.journal.waiting(None)
+        if outcome != "deferred":
+            supervision.journal.waiting(None)
+
+
+def _defer(attempt: dict, page, message: str, since: float, kind: str) -> None:
+    """Remet la candidature en fin de file, onglet ouvert ; ses notifications restent actives."""
+    db.defer_application_attempt(attempt["id"], {
+        "kind": "waiting_user", "message": message, "action": "open_browser", "deferred": True,
+        "waiting_since": since, "step": kind, "resume_url": None if page.is_closed() else page.url,
+    }, delay_s=ROTATION_DELAY_S)
 
 
 PREFILL_KINDS = {"text", "email", "tel", "url"}
@@ -1305,7 +1626,7 @@ def _prefill_known(page, supervision, *, login: bool = False) -> list[str]:
     """
     try:
         page.locator("body").evaluate(TAG_CONTROLS_JS)
-        soup = BeautifulSoup(page.content(), "html.parser")
+        soup = BeautifulSoup(_content(page), "html.parser")
     except PlaywrightError:
         return []
     secret = soup.select_one('input[type="password"]')
@@ -1360,6 +1681,8 @@ def _classify_after_wait(tab, supervision, kind: str) -> str:
 
 def _after_human_step(attempt: dict, outcome: str, page, decision: dict | None = None) -> None:
     """Pose l'intervention correspondant à une attente qui n'a pas abouti à la reprise."""
+    if outcome == "deferred":
+        return  # déjà remise en fin de file par _wait_for_user
     if outcome == "confirmed":
         _ai_intervention(attempt, "already_confirmed", decision,
                          "La page affiche une confirmation : tu as sans doute terminé l'envoi toi-même. "
@@ -1382,9 +1705,29 @@ def _claim_tab(page, attempt: dict) -> None:
         page.evaluate("([key, value]) => sessionStorage.setItem(key, value)",
                       [TAB_KEY, str(attempt["application_id"])])
         profile.atomic_write(_proof_directory(attempt) / "onglet.json",
-                             json.dumps({"url": page.url}, ensure_ascii=False).encode())
+                             json.dumps({"url": page.url, "target": _target_id(page)}, ensure_ascii=False).encode())
     except (PlaywrightError, OSError, db.NotFound):
         pass
+
+
+def _target_id(page) -> str | None:
+    """Identifiant de l'onglet dans le navigateur (Chromium, Brave…) : stable d'une connexion à l'autre et quel que
+    soit le site affiché, contrairement au marquage par ``sessionStorage``, propre à chaque domaine."""
+    try:
+        session = page.context.new_cdp_session(page)
+        try:
+            return session.send("Target.getTargetInfo")["targetInfo"]["targetId"]
+        finally:
+            session.detach()
+    except (PlaywrightError, KeyError, AttributeError, TypeError):
+        return None
+
+
+def _last_tab_target(attempt: dict) -> str | None:
+    try:
+        return json.loads(private_io.read_text(_proof_directory(attempt) / "onglet.json")).get("target")
+    except (OSError, ValueError, db.NotFound):
+        return None
 
 
 def _last_tab_url(attempt: dict) -> str | None:
@@ -1418,6 +1761,23 @@ def _resume_page(context, attempt: dict):
     l'offre (le plus avancé dans la candidature d'abord). Un onglet marqué pour une autre offre n'est
     jamais pris.
     """
+    target = _last_tab_target(attempt)
+    if target:
+        # L'onglet de cette candidature, même passé d'un site à l'autre (JobTeaser → Yello, Alstom → SuccessFactors).
+        for tab in list(context.pages):
+            try:
+                if not tab.is_closed() and _target_id(tab) == target:
+                    # Même onglet, mais repris depuis pour une autre candidature : jamais pris.
+                    try:
+                        owner = tab.evaluate("key => sessionStorage.getItem(key)", TAB_KEY)
+                    except PlaywrightError:
+                        owner = None  # page sans sessionStorage (data:, about:) : rien ne la dit à une autre offre
+                    if owner is not None and owner != str(attempt["application_id"]):
+                        continue
+                    tab.bring_to_front()
+                    return tab
+            except PlaywrightError:
+                continue
     last = _last_tab_url(attempt)
     urls = [url for url in ((attempt.get("intervention") or {}).get("resume_url"), last,
                             attempt.get("target_url")) if url]
@@ -1645,6 +2005,104 @@ def _mark_provider_form(page, provider: str) -> bool:
     return False
 
 
+SHADOW_FIELDS_JS = r"""root => {
+  // Champs rangés dans des shadow roots (SmartRecruiters « spl-input », « spl-dropzone ») : invisibles dans
+  // outerHTML. Chacun reçoit un repère positionnel (reposé à l'identique après un nouveau rendu) que les
+  // sélecteurs de Playwright atteignent à travers le shadow root.
+  const clip = text => (text || '').replace(/\s+/g, ' ').trim().slice(0, 160);
+  const found = [];
+  const walk = node => {
+    for (const el of node.querySelectorAll('*')) {
+      if (!el.shadowRoot) continue;
+      found.push(...el.shadowRoot.querySelectorAll('input,select,textarea'));
+      walk(el.shadowRoot);
+    }
+  };
+  walk(root);
+  const hostOf = el => { const r = el.getRootNode(); return r && r.host ? r.host : null; };
+  const meaningful = text => (text || '').replace(/[\s*:•·\-–—()]+/g, '').length > 0;
+  const questionOf = el => {
+    // Question portée par un composant englobant (« spl-form-field label=… », bloc de question SmartRecruiters).
+    for (let node = el, depth = 0; node && depth < 14; depth++) {
+      for (const key of ['label', 'aria-label', 'question', 'data-label', 'heading'])
+        if (node.getAttribute && meaningful(node.getAttribute(key))) return node.getAttribute(key);
+      if (node.matches && node.matches('fieldset,[role=group],spl-form-field,[class*=question],[data-test*=question]')) {
+        const legend = node.querySelector && node.querySelector('legend,label,spl-typography-title,spl-typography-body,p,h3,h4');
+        if (legend && meaningful(legend.innerText)) return legend.innerText;
+        const first = (node.innerText || '').split('\n').map(line => line.trim()).find(meaningful);
+        if (first) return first;
+      }
+      const root = node.getRootNode && node.getRootNode();
+      node = node.parentElement || (root && root.host) || null;
+    }
+    return '';
+  };
+  return found.map((el, index) => {
+    el.setAttribute('data-jobradar-shadow', String(index + 1));
+    const type = (el.getAttribute('type') || el.tagName).toLowerCase();
+    const parts = [];
+    if (el.labels) for (const label of el.labels) parts.push(label.innerText);
+    for (const key of ['aria-label', 'placeholder', 'title']) if (el.getAttribute(key)) parts.push(el.getAttribute(key));
+    let required = el.required || el.getAttribute('aria-required') === 'true';
+    for (let host = hostOf(el), depth = 0; host && depth < 3; host = hostOf(host), depth++) {
+      if (!parts.join('').trim())
+        for (const key of ['label', 'aria-label', 'placeholder', 'browselabel', 'title'])
+          if (host.getAttribute(key)) parts.push(host.getAttribute(key));
+      required = required || host.hasAttribute('required');
+    }
+    if (!meaningful(parts.join(''))) {
+      parts.length = 0;  // « * » seul : l'astérisque d'obligation n'est pas un libellé
+      const question = questionOf(el);
+      if (question) parts.push(question);
+    }
+    if (!meaningful(parts.join(''))) {
+      // Zone de dépôt sans libellé (SmartRecruiters) : le contexte la nomme, data-test et composants parents
+      // (« resume-upload », « oc-resume-upload » pour le CV ; « apply-with-resume » pour le pré-remplissage).
+      const context = [];
+      for (let node = el, depth = 0; node && depth < 12 && context.length < 4; depth++) {
+        const test = node.getAttribute && node.getAttribute('data-test');
+        if (test) context.push(test.replace(/[-_]/g, ' '));
+        if (node.tagName && node.tagName.includes('-') && /^(OC|SR)-/.test(node.tagName))
+          context.push(node.tagName.toLowerCase().replace(/^(oc|sr)-/, '').replace(/-/g, ' '));
+        const root = node.getRootNode && node.getRootNode();
+        node = node.parentElement || (root && root.host) || null;
+      }
+      parts.push(...context);
+      if (!parts.join('').trim()) for (let h = hostOf(el); h && !parts.join('').trim(); h = hostOf(h)) parts.push(h.innerText || '');
+    }
+    const rects = el.getClientRects().length > 0;
+    return {index: index + 1, type, name: el.getAttribute('name') || el.id || '', label: clip(parts.join(' ')),
+            required, visible: rects || type === 'file', maxlength: el.maxLength > 0 ? el.maxLength : null,
+            options: el.tagName === 'SELECT' ? [...el.options].filter(o => o.value !== '').map(o => clip(o.text)) : []};
+  });
+}"""
+SHADOW_KINDS = {"textarea": "textarea", "select": "select", "file": "file", "checkbox": "checkbox", "radio": "radio",
+                "email": "email", "tel": "tel", "url": "url", "number": "number"}
+
+
+def _shadow_fields(container) -> list:
+    """Champs des composants web du bloc (shadow DOM), au format des règles."""
+    try:
+        raw = container.evaluate(SHADOW_FIELDS_JS)
+    except PlaywrightError:
+        return []
+    fields = []
+    for item in raw:
+        if not item["visible"] or item["type"] in {"hidden", "submit", "button", "image", "search"}:
+            continue
+        kind = SHADOW_KINDS.get(item["type"], "text")
+        label = item["label"] or item["name"]
+        if kind == "file" and "apply with resume" in application_adapters._fold(label):
+            continue  # pré-remplissage depuis le CV : y déposer un fichier réécrirait les champs déjà remplis
+        folded = application_adapters._fold(f"{item['name']} {label}")
+        sensitive = any(term in folded for term in application_adapters.SENSITIVE_TERMS)
+        fields.append(application_adapters.Field(
+            f'[data-jobradar-shadow="{item["index"]}"]', item["name"], label, kind, bool(item["required"]),
+            tuple(item["options"]), sensitive, item["maxlength"],
+            application_adapters.classify_text_field(kind, item["name"], label, sensitive)))
+    return fields
+
+
 def _marked_match(page):
     """Champs lus dans le conteneur effectivement marqué : Python et la page visent le même bloc."""
     container = page.locator("[data-jobradar-form]")
@@ -1662,6 +2120,7 @@ def _marked_match(page):
     fields = [field for field in fields if container.first.locator(field.selector).count()
               and (field.kind not in HIDDEN_SKIPPED_KINDS or container.first.locator(field.selector).first.is_visible())]
     fields += _listbox_fields(page, container.first)
+    fields += _shadow_fields(container.first)
     return application_adapters.FormMatch(fields, "[data-jobradar-form]") if fields else None
 
 
@@ -1740,7 +2199,7 @@ def _live_form(page, provider: str):
     Une fenêtre modale encore fermée contient souvent le formulaire : le remplir échouerait sur des
     champs invisibles. Il n'est donc retenu qu'une fois affiché.
     """
-    match = application_adapters.adapter_for(provider).locate(page.content())
+    match = application_adapters.adapter_for(provider).locate(_content(page))
     if provider != "generic":
         return match
     if not _mark_application_container(page):
@@ -1886,7 +2345,7 @@ def _confirm_wttj_address(page, form, plan: dict) -> bool:
 def _wait_for_application_ui(page, provider: str, timeout_ms: int = RENDER_WAIT_MS) -> str:
     deadline = time.monotonic() + timeout_ms / 1000
     while time.monotonic() < deadline:
-        html = page.content()
+        html = _content(page)
         try:
             application_adapters.adapter_for(provider).locate(html)
             if _mark_application_container(page):
@@ -1921,7 +2380,9 @@ def process(attempt: dict) -> None:
         _intervention(attempt["id"], "missing_document", "Le fichier CV sélectionné est introuvable.")
         return
     application = db.get_application(attempt["application_id"])
-    if application.get("offer_online") is False or capture.is_offer_online(attempt["target_url"]) is False:
+    # Retour d'une candidature mise de côté (étape humaine) : l'offre a été vérifiée au premier passage.
+    if application.get("offer_online") is False or (
+            _rotating(attempt) is None and capture.is_offer_online(attempt["target_url"]) is False):
         _offer_removed(attempt, "L'offre n'est plus en ligne. Aucun envoi n'a été effectué ; "
                        "le robot passe à la candidature suivante.")
         return
@@ -1938,7 +2399,7 @@ def process(attempt: dict) -> None:
     # l'onglet est laissé à l'utilisateur (le site lit souvent le fichier seulement à l'envoi), sinon supprimées.
     held_key = f"tentative-{attempt['id']}"
     private_io.release_stale_held(_held_copies_needed)
-    files = private_io.hold_plain_copies(held_key, files)
+    encrypted = files
     try:
         lock_dir.mkdir(parents=True, exist_ok=True)
         settings = config.browser_settings()
@@ -1960,13 +2421,19 @@ def process(attempt: dict) -> None:
                     except PlaywrightError:
                         pass
 
+        # Copies déchiffrées faites APRÈS l'ouverture du navigateur : rouvrir une fenêtre fermée supprime toutes
+        # les copies gardées (close_persistent_browser), celles de cette tentative comprises.
         if settings["engine"] == "chromium" and settings.get("keep_open", True):
-            run(_long_lived_context())
+            context = _long_lived_context()
+            files = private_io.hold_plain_copies(held_key, encrypted)
+            run(context)
         else:
             with sync_playwright() as playwright:
                 with _browser_context(playwright) as context:
+                    files = private_io.hold_plain_copies(held_key, encrypted)
                     run(context)
     except (PlaywrightError, OSError, ValueError) as exc:
+        LOGGER.warning("Candidature assistée %s interrompue : %s", attempt["id"], exc, exc_info=True)
         if submit_was_clicked(attempt["id"]):
             submission_unconfirmed(attempt["id"])
             return
@@ -2037,7 +2504,7 @@ def _application_form(page, attempt: dict, provider: str, *, follow_link: bool, 
     try:
         return provider, _live_form(page, provider), page
     except (application_adapters.NotApplicationForm, ValueError):
-        link = application_adapters.find_apply_link(page.content()) if follow_link else None
+        link = application_adapters.find_apply_link(_content(page)) if follow_link else None
     if link:
         from . import application_flow  # évite une dépendance circulaire au chargement
         page.goto(urljoin(page.url, link), wait_until="domcontentloaded", timeout=45_000)
@@ -2117,12 +2584,24 @@ class _Supervision:
             self.journal.note("Informations lues dans le CV et la lettre : " + ", ".join(sorted(facts)))
         return facts
 
-    def decide(self, page, *, hints: dict | None = None, pending: list[dict] | None = None):
-        """Décision filtrée, ou ``None`` si l'IA est indisponible (repli sur les heuristiques)."""
+    def snapshot(self, page):
+        """Instantané seul, sans appel IA ; ``None`` si l'IA est désactivée ou la page illisible."""
+        if not self.available:
+            return None
+        try:
+            return application_supervisor.snapshot(page)
+        except PlaywrightError:
+            return None
+
+    def decide(self, page, *, hints: dict | None = None, pending: list[dict] | None = None, snap: dict | None = None):
+        """Décision filtrée, ou ``None`` si l'IA est indisponible (repli sur les heuristiques).
+
+        ``snap`` : instantané déjà pris par l'appelant (évite de relire la page avant l'appel IA).
+        """
         if not self.available:
             return None, None
         try:
-            snap = application_supervisor.snapshot(page)
+            snap = snap or application_supervisor.snapshot(page)
             decision = application_supervisor.decide(snap, offer=self.offer, values=self.values,
                                                      hints=hints, pending=pending)
         except (application_supervisor.SupervisionError, PlaywrightError) as exc:
@@ -2273,16 +2752,26 @@ def _clickable(page, button) -> bool:
 FORM_KINDS = {"application_form", "multi_step_form"}
 AI_CONTAINER_JS = r"""(ids) => {
   const fields = 'input:not([type=hidden]),select,textarea';
-  const controls = ids.map(id => document.querySelector(`[data-jobradar-id="${id}"]`)).filter(Boolean);
+  const deepAll = (selector, root = document, found = []) => {
+    found.push(...root.querySelectorAll(selector));
+    for (const el of root.querySelectorAll('*')) if (el.shadowRoot) deepAll(selector, el.shadowRoot, found);
+    return found;
+  };
+  // Composant web : l'élément désigné vit dans un shadow root ; le bloc se calcule sur son hôte du DOM classique.
+  const lightOf = el => { while (el && el.getRootNode() !== document && el.getRootNode().host) el = el.getRootNode().host;
+                          return el; };
+  const controls = ids.map(id => deepAll(`[data-jobradar-id="${id}"]`)[0]).filter(Boolean).map(lightOf);
   if (!controls.length) return false;
   // Le dépôt du CV est souvent un champ caché que l'IA ne désigne pas : le bloc l'englobe aussi.
-  controls.push(...document.querySelectorAll('input[type=file]'));
+  controls.push(...deepAll('input[type=file]').map(lightOf));
+  const deepHas = (box, selector) => !!box.querySelector(selector) || deepAll(selector, box).length > 0
+    || [...box.querySelectorAll('*')].some(el => el.shadowRoot && deepAll(selector, el.shadowRoot).length > 0);
   const forms = new Set(controls.map(el => el.closest('form')));
   let target = forms.size === 1 && !forms.has(null) ? [...forms][0] : controls[0].parentElement;
   while (target && !controls.every(el => target.contains(el))) target = target.parentElement;
   const action = 'button,[role=button],input[type=submit],input[type=button]';
-  while (target && target !== document.body && !target.querySelector(action)) target = target.parentElement;
-  if (!target || !target.querySelector(fields) || !target.getClientRects().length) return false;
+  while (target && target !== document.body && !deepHas(target, action)) target = target.parentElement;
+  if (!target || !deepHas(target, fields) || !target.getClientRects().length) return false;
   document.querySelectorAll('[data-jobradar-form]').forEach(el => el.removeAttribute('data-jobradar-form'));
   target.setAttribute('data-jobradar-form', '');
   return true;
@@ -2306,6 +2795,11 @@ def _ai_form(page, decision: dict | None, snap: dict | None = None):
         # forment le bloc, pour que la question te soit posée au lieu d'un arrêt « pas un formulaire ».
         ids = [item["id"] for item in snap["elements"] if item.get("required")
                and item["tag"] in {"input", "select", "textarea"} and item.get("type") != "file"]
+    if not ids and snap and any(item["type"] == "click" and item["purpose"] == "next_step" for item in actions):
+        # « Suivant » demandé sans rien désigner (SmartRecruiters) : cliquer sur une étape vide ne mène nulle
+        # part ; les champs visibles forment le bloc, remplis par les règles avant le clic.
+        ids = [item["id"] for item in snap["elements"]
+               if item["tag"] in {"input", "select", "textarea"} and item.get("type") not in {"hidden", "search"}]
     if not ids:
         return None
     ids += [item["id"] for item in actions if item["type"] == "click" and item["purpose"] in {"submit", "next_step"}]
@@ -2324,9 +2818,10 @@ def _ai_navigate(page, attempt: dict, provider: str, supervision: _Supervision, 
     si l'IA est indisponible.
     """
     from . import application_flow  # évite une dépendance circulaire au chargement
-    login_attempted = False
+    login_attempted = _rotating(attempt) is not None  # connexion déjà tentée au premier passage
     stalled = loading_waited = False
     followed: set[str] = set()
+    last_clicked: list[dict] = []
     for _ in range(application_supervisor.MAX_DECISIONS):
         if _page_says_offer_removed(page):
             supervision.journal.note("Offre clôturée détectée dans le texte visible de la page.")
@@ -2356,7 +2851,25 @@ def _ai_navigate(page, attempt: dict, provider: str, supervision: _Supervision, 
                 continue
             _after_human_step(attempt, outcome, page)
             return None
-        snap, decision = supervision.decide(page, hints=hints)
+        # Instantané d'abord : une page encore vide ou inchangée après un clic est relue sans payer un appel IA
+        # (~20 s) dont la réponse serait jetée.
+        snap = supervision.snapshot(page)
+        if snap is not None and len(snap["elements"]) < 5 and not loading_waited:
+            loading_waited = True
+            supervision.journal.note("Page presque vide : attente de la fin du chargement.")
+            _settle(page)
+            page.wait_for_timeout(3_000)
+            continue
+        if snap is not None and snap["hash"] == supervision.last_hash and not stalled:
+            stalled = True
+            cookie = _dismiss_cookies(page)
+            supervision.journal.note("Le clic n'a rien changé : " + (f"bandeau « {cookie} » fermé, " if cookie else "")
+                                     + "nouvel essai après une courte attente.")
+            page.wait_for_timeout(3_000)
+            hints = hints | {"clic_precedent_sans_effet": True, "elements_sans_effet": last_clicked}
+            supervision.last_hash = None
+            continue
+        snap, decision = supervision.decide(page, hints=hints, snap=snap)
         if decision is None:
             return UNRESOLVED
         if len(snap["elements"]) < 5 and not loading_waited:
@@ -2367,16 +2880,26 @@ def _ai_navigate(page, attempt: dict, provider: str, supervision: _Supervision, 
             page.wait_for_timeout(3_000)
             continue
         if snap["hash"] == supervision.last_hash and not stalled:
-            # Clic parti avant que la page soit prête, ou masqué par un bandeau : une seconde chance.
+            # Clic parti avant que la page soit prête, ou masqué par un bandeau : une seconde chance, en signalant
+            # l'élément sans effet (lien d'en-tête qui ne fait que défiler) pour que l'IA en choisisse un autre.
             stalled = True
             cookie = _dismiss_cookies(page)
             supervision.journal.note("Le clic n'a rien changé : " + (f"bandeau « {cookie} » fermé, " if cookie else "")
                                      + "nouvel essai après une courte attente.")
             page.wait_for_timeout(3_000)
-            hints = hints | {"clic_precedent_sans_effet": True}
+            hints = hints | {"clic_precedent_sans_effet": True, "elements_sans_effet": last_clicked}
             supervision.last_hash = None
             continue
         if snap["hash"] == supervision.last_hash:
+            link = _rule_apply_link(page, followed)
+            if link:
+                # Dernier recours avant d'abandonner : le lien de candidature repéré par les règles.
+                followed.add(link)
+                supervision.journal.note(f"Aucun progrès : lien de candidature suivi par les règles : {link}")
+                page.goto(link, wait_until="domcontentloaded", timeout=45_000)
+                _wait_for_application_ui(page, provider)
+                supervision.last_hash = None
+                continue
             supervision.journal.decision(page, snap, decision, ["aucun progrès depuis l'étape précédente"])
             _ai_intervention(attempt, "no_progress", decision,
                              "La page n'a pas changé après l'action demandée. Rien n'a été envoyé.",
@@ -2434,6 +2957,7 @@ def _ai_navigate(page, attempt: dict, provider: str, supervision: _Supervision, 
                              action="manual_fallback")
             return None
         executed = []
+        last_clicked = [{"id": item["id"], "purpose": item["purpose"]} for item in clicks]
         for item in clicks:
             before = set(page.context.pages)
             target = page.locator(f'[data-jobradar-id="{item["id"]}"]').first
@@ -2444,7 +2968,8 @@ def _ai_navigate(page, attempt: dict, provider: str, supervision: _Supervision, 
                 executed.append(f"clic n°{item['id']} ({item['purpose']}) impossible : {exc.message[:120]}")
                 continue
             executed.append(f"clic n°{item['id']} ({item['purpose']}) : {item['reason']}")
-            opened = _new_tabs(page, before, wait=new_tab)
+            # Un « Postuler » peut ouvrir son onglet en JavaScript, sans target=_blank : on l'attend aussi.
+            opened = _new_tabs(page, before, wait=new_tab or item["purpose"] == "open_application")
             if opened:
                 page = opened.pop()
                 page.wait_for_load_state("domcontentloaded", timeout=45_000)
@@ -2517,7 +3042,7 @@ def _locate(page, attempt: dict, provider: str, step: int, supervision: _Supervi
         if located != UNRESOLVED:
             return located
         supervision.journal.note("Règles automatiques sans résultat : l'IA prend la main.")
-    html = page.content()
+    html = _content(page)
     hints = {"lien_postuler_detecte": application_adapters.find_apply_link(html) or "",
              "bouton_postuler_detecte": (_action_button(page)[1] or "")}
     located = _ai_navigate(page, attempt, provider, supervision, hints)
@@ -2561,14 +3086,28 @@ def _supervise_form(form, page, plan: dict, supervision: _Supervision, files: di
             value = supervision.values[action["source"]]
             if field.get("maxlength") and len(value) > field["maxlength"]:
                 value = None
+            question = supervision.values.get(f"{action['source']}_question")
+            if question is not None and not application_supervisor.answer_matches(field["label"], question):
+                value = None  # réponse type d'une autre question : jamais recopiée, la question te sera posée
+                executed.append(f"{field['label'][:60]} : réponse type « {question[:40]} » écartée (autre question)")
         elif action["type"] == "fill" and action["source"] == "motivation":
             try:
-                if not cache.get("message"):
-                    cache["message"] = (
-                        application_adapters.letter_excerpt(cache.get("letter_paragraphs"), field.get("maxlength"))
-                        or application_adapters.motivation_message(candidate, application, letter_text, lang,
-                                                                   field.get("maxlength")))
-                value = cache["message"]
+                if application_adapters.pitch_question(field):
+                    # Question précise : réponse rédigée pour elle (déjà prête si le plan IA l'a produite).
+                    answers = cache.setdefault("questions", {})
+                    if not answers.get(field["label"]):
+                        answers[field["label"]] = application_adapters.motivation_message(
+                            candidate, db.offer_brief(application["id"]), letter_text, lang,
+                            min(field.get("maxlength") or 600, application_adapters.QUESTION_LIMIT), field["label"])
+                    value = answers[field["label"]]
+                else:
+                    if not cache.get("message"):
+                        cache["message"] = (
+                            application_adapters.letter_excerpt(cache.get("letter_paragraphs"),
+                                                                field.get("maxlength"))
+                            or application_adapters.motivation_message(candidate, application, letter_text, lang,
+                                                                       field.get("maxlength")))
+                    value = cache["message"]
             except (ai.AIError, ValueError):
                 value = None
         elif action["type"] == "fill" and action["source"] == "lettre":
@@ -2590,6 +3129,15 @@ def _supervise_form(form, page, plan: dict, supervision: _Supervision, files: di
                        if item["type"] == "click" and item["purpose"] in {"submit", "next_step"}), None)
     if designated is not None:
         locator = form.locator(f'[data-jobradar-id="{designated["id"]}"]')
+        if not locator.count():
+            # Bouton placé hors de la balise mais rattaché au formulaire par l'attribut HTML form="…" (HelloWork).
+            outside = page.locator(f'[data-jobradar-id="{designated["id"]}"]')
+            try:
+                form_id = form.get_attribute("id")
+                if form_id and outside.count() and outside.first.get_attribute("form") == form_id:
+                    locator = outside
+            except PlaywrightError:
+                pass
         if locator.count():
             button = (designated["purpose"], locator.first)
             executed.append(f"bouton n°{designated['id']} désigné ({designated['purpose']})")
@@ -2605,8 +3153,15 @@ def _final_review(plan: dict, supervision: _Supervision) -> list[str]:
     """Contrôle structurel de l'IA, sans valeurs privées ni noms de fichiers."""
     if supervision.mode == "off" or not supervision.available:
         return []
-    fields = [{"label": item.get("label") or "Champ", "source": item.get("source") or "local",
-               "type": item.get("kind") or "text"} for item in plan["values"]]
+    fields = []
+    for item in plan["values"]:
+        entry = {"label": item.get("label") or "Champ", "source": item.get("source") or "local",
+                 "type": item.get("kind") or "text"}
+        key = str(item.get("source") or "").split(":", 1)[-1]
+        question = supervision.values.get(f"{key}_question")
+        if question:
+            entry["question_de_la_reponse_type"] = question[:160]  # pour repérer une réponse à une autre question
+        fields.append(entry)
     try:
         issues = application_supervisor.review(fields, supervision.offer)
     except application_supervisor.SupervisionError as exc:
@@ -2618,18 +3173,13 @@ def _final_review(plan: dict, supervision: _Supervision) -> list[str]:
 
 def _run_session(context, attempt: dict, provider: str, candidate: dict, files: dict, approved: bool) -> str | None:
     """Parcourt le formulaire ; renvoie « submitted » si l'envoi est confirmé, sinon une intervention est posée."""
+    # Un onglet déjà ouvert pour cette candidature est toujours repris tel quel : rien n'est rechargé ni rouvert,
+    # ce qui est déjà rempli (par le robot ou par toi) reste, et le parcours continue là où il s'était arrêté.
+    # Le lien de l'offre n'est ouvert que s'il n'existe aucun onglet utilisable.
     page = _resume_page(context, attempt)
+    if page is not None and page.url in {"", "about:blank"}:
+        page.goto(attempt["target_url"], wait_until="domcontentloaded", timeout=45_000)
     resumed = page is not None
-    if (resumed and (attempt.get("intervention") or {}).get("kind") != "resume"
-            and "myworkdayjobs" not in page.url):
-        # Reprise après une erreur : le formulaire repart propre, sans les saisies d'une tentative précédente.
-        # Après une étape faite par toi (connexion, compte), ou sur Workday dont le parcours en plusieurs
-        # étapes se perdrait, l'onglet est gardé tel quel.
-        try:
-            page.reload(wait_until="domcontentloaded", timeout=45_000)
-            _settle(page)
-        except PlaywrightError:
-            pass
     if not resumed:
         page = context.new_page()
         page.goto(attempt["target_url"], wait_until="domcontentloaded", timeout=45_000)
@@ -2639,9 +3189,14 @@ def _run_session(context, attempt: dict, provider: str, candidate: dict, files: 
                              f"(supervision IA : {supervision.mode})")
     collected: dict[str, dict] = {}
     final_submit = None
-    login_attempted = False
+    # Une candidature remise en fin de file a déjà tenté la connexion au premier passage : la retenter à chaque
+    # retour réécrirait les identifiants (verrouillage, captcha) pendant que tu te connectes dans l'onglet.
+    login_attempted = _rotating(attempt) is not None
+    cv_attached = False  # un seul dépôt du CV par session : jamais de second fichier ni de clic sur « supprimer »
     # Une page générique peut mener, via « Postuler », à un formulaire Workday en plusieurs étapes.
-    max_steps = WORKDAY_MAX_STEPS if provider in {"workday", "welcometothejungle", "generic"} else 1
+    # Toute plateforme peut avoir plusieurs étapes (SmartRecruiters OneClick : coordonnées, puis questions) ; une
+    # page unique sort de la boucle dès qu'aucun « Suivant » n'est désigné, la limite ne sert qu'aux boucles.
+    max_steps = WORKDAY_MAX_STEPS
     for step in range(max_steps):
         if step == 0 and not resumed:
             if _choose_resume_method(page, files):
@@ -2708,7 +3263,9 @@ def _run_session(context, attempt: dict, provider: str, candidate: dict, files: 
             motivation_path = _proof_directory(attempt) / "motivation.md"
             if motivation_path.exists():
                 cache["message"] = private_io.read_text(motivation_path).split("\n\n", 1)[-1].strip()
-            plan = application_adapters.ai_plan(plan, candidate, application, letter_text, lang, cache)
+            # L'IA voit les missions et le profil recherché, pas seulement l'intitulé de l'offre.
+            plan = application_adapters.ai_plan(plan, candidate, db.offer_brief(attempt["application_id"]),
+                                                letter_text, lang, cache)
             if cache.get("message") and not motivation_path.exists():
                 profile.atomic_write(motivation_path,
                                      ("# Message de motivation\n\n" + cache["message"] + "\n").encode())
@@ -2720,6 +3277,13 @@ def _run_session(context, attempt: dict, provider: str, candidate: dict, files: 
                                            application, letter_text, lang)
         plan = _merge_user_answers(plan, attempt.get("answers") or [])
         _fill(form, plan)
+        if any(item["kind"] == "file" for item in plan["values"]):
+            cv_attached = True
+        elif files.get("cv") and not cv_attached and not _resume_already_attached(page):
+            dropped = _upload_through_chooser(page, files["cv"])
+            if dropped:
+                cv_attached = True
+                supervision.journal.note(f"CV déposé par la fenêtre de choix de fichier ({dropped}).")
         if provider == "welcometothejungle" and _confirm_wttj_address(page, form, plan):
             supervision.journal.note("Suggestion d'adresse Welcome to the Jungle validée.")
         if any(item["kind"] == "file" for item in plan["values"]):
@@ -2768,9 +3332,16 @@ def _run_session(context, attempt: dict, provider: str, candidate: dict, files: 
                 if step_button is not None:
                     designated = ("next_step", step_button)
                     supervision.journal.note("Bouton d'étape reconnu (« Continuer ») : passage à l'étape suivante.")
+            if designated and designated[0] == "next_step" and _is_final_button(designated[1]):
+                # L'IA a pris le bouton d'envoi (« Envoyer », « Postuler ») pour un « Suivant » : il passe par
+                # l'envoi protégé (capture, clic noté, jamais de doublon), jamais par un simple clic d'étape.
+                supervision.journal.note("Bouton désigné comme « Suivant » mais libellé d'envoi : traité comme l'envoi.")
+                designated = ("submit", designated[1])
             if designated and designated[0] == "next_step":
                 # Formulaire en plusieurs étapes : « Suivant » n'envoie rien, on passe à l'étape suivante.
+                # Certains « Continuer » envoient pourtant (Yello) : aucun clic après un arrêt demandé.
                 before = application_supervisor.snapshot(page)["hash"]
+                db.ensure_attempt_running(attempt["id"])
                 designated[1].click(timeout=10_000)
                 page.wait_for_timeout(1500)
                 if application_supervisor.snapshot(page)["hash"] == before:
@@ -2782,6 +3353,7 @@ def _run_session(context, attempt: dict, provider: str, candidate: dict, files: 
                     retry = next((named.nth(index) for index in range(named.count()) if named.nth(index).is_visible()),
                                  designated[1] if designated[1].count() else None)
                     if retry is not None:
+                        db.ensure_attempt_running(attempt["id"])
                         retry.click(timeout=10_000)
                         page.wait_for_timeout(2_000)
                 if application_supervisor.snapshot(page)["hash"] == before:
@@ -2793,6 +3365,18 @@ def _run_session(context, attempt: dict, provider: str, candidate: dict, files: 
                                          [{"label": "Aucun message d'erreur visible", "reason": "page inchangée"}],
                                   preview=_preview(combined), action="verify")
                     return None
+                if _step_was_submission(page):
+                    # Le bouton d'étape était l'envoi final : la candidature est partie. Le fait est noté aussitôt,
+                    # pour qu'aucune reprise ne puisse la renvoyer, et la confirmation est gardée comme preuve.
+                    try:
+                        db.mark_submit_clicked(attempt["id"])
+                    except db.Conflict:
+                        # Arrêtée pendant le clic : elle est partie quand même, elle doit apparaître envoyée.
+                        db.record_submission_after_stop(attempt["id"])
+                    _write_answers(attempt, combined)
+                    supervision.journal.note(f"Le bouton de l'étape {step + 1} était l'envoi final : confirmation "
+                                             "d'envoi affichée par le site.")
+                    return _record_confirmation(page, attempt, provider, supervision)
                 supervision.journal.note(f"Étape {step + 1} remplie, passage à l'étape suivante.")
                 continue
             if designated and designated[0] == "submit":
@@ -2802,7 +3386,9 @@ def _run_session(context, attempt: dict, provider: str, candidate: dict, files: 
         navigation, is_final = _workday_navigation(page)
         if navigation is None and designated:
             # Bouton hors des repères Workday habituels : celui que l'IA a désigné dans le formulaire.
-            navigation, is_final = designated[1], designated[0] == "submit"
+            navigation, is_final = designated[1], designated[0] == "submit" or _is_final_button(designated[1])
+        if navigation is not None and not is_final:
+            supervision.journal.note(f"Étape {step + 1} : clic sur « {_button_text(navigation)[:40]} ».")
         if navigation is None:
             _intervention(attempt["id"], "navigation_missing",
                           "Le bouton permettant de poursuivre sur Workday est introuvable.",
@@ -2811,11 +3397,12 @@ def _run_session(context, attempt: dict, provider: str, candidate: dict, files: 
         if is_final:
             final_submit, plan = navigation, combined
             break
+        db.ensure_attempt_running(attempt["id"])
         navigation.click(timeout=10_000)
         page.wait_for_timeout(1000)
     else:
         _intervention(attempt["id"], "too_many_steps",
-                      "Le formulaire Workday dépasse la limite de sécurité de huit étapes.", action="manual_fallback")
+                      "Le formulaire dépasse la limite de sécurité de huit étapes : vérifie sur le site où il en est.", action="manual_fallback")
         return None
     proof = _proof_directory(attempt)
     page.screenshot(path=str(proof / "avant-envoi.png"), full_page=True)
@@ -2835,6 +3422,18 @@ def _run_session(context, attempt: dict, provider: str, candidate: dict, files: 
     submit = (final_submit if final_submit is not None else
               next((form.locator(selector).first for selector in SUBMIT_SELECTORS[provider]
                     if form.locator(selector).count()), None))
+    if submit is None and provider == "smartrecruiters":
+        # Pied de page OneClick (« Envoyer ») hors du bloc marqué : sélecteur propre à SmartRecruiters, sur la page.
+        footer = page.locator('[data-test="footer-submit"] button')
+        shown = [footer.nth(index) for index in range(min(footer.count(), 6)) if footer.nth(index).is_visible()]
+        submit = shown[0] if len(shown) == 1 else None  # pieds de page bureau et mobile : le seul visible
+    if submit is None:
+        # Bouton d'un composant web (« spl-button » Envoyer), sans type=submit : dans le formulaire. La barre
+        # d'actions SmartRecruiters est hors du bloc marqué : là seulement, unique bouton « Envoyer » de la page
+        # (ailleurs, un bouton de la page peut être le « Postuler » de l'annonce ou l'« Envoyer » d'un chat).
+        submit = _labelled_submit(form)
+        if submit is None and provider == "smartrecruiters":
+            submit = _labelled_submit(page, PAGE_SUBMIT_LABEL_RE)
     if submit is None:
         _intervention(attempt["id"], "submit_missing", "Bouton d'envoi introuvable.")
         return None
@@ -2845,6 +3444,14 @@ def _run_session(context, attempt: dict, provider: str, candidate: dict, files: 
         return None
     # À partir d'ici la candidature peut être partie : le fait est enregistré avant le clic,
     # pour qu'aucune reprise (Réessayer, redémarrage) ne puisse la renvoyer.
+    before_click = []
+    url_before = page.url
+    try:
+        before_click = page.evaluate(DEEP_ERRORS_JS)
+        if before_click:
+            supervision.journal.note("Avant le clic d'envoi : " + " | ".join(before_click)[:600])
+    except PlaywrightError:
+        pass
     db.mark_submit_clicked(attempt["id"])
     submit.click(timeout=10_000)
     page.wait_for_timeout(1500)
@@ -2855,10 +3462,53 @@ def _run_session(context, attempt: dict, provider: str, candidate: dict, files: 
         # Après le clic seulement, l'IA peut reconnaître une confirmation formulée autrement.
         _, decision = supervision.decide(page)
         if not decision or decision["page_kind"] != "confirmation":
+            # Ce que montre la page après le clic : capture et messages d'erreur (shadow DOM compris), pour savoir
+            # si le site a refusé l'envoi (réponse non prise en compte) ou affiche une confirmation inconnue.
+            try:
+                page.screenshot(path=str(proof / "apres-envoi.png"), full_page=True)
+                shown = page.evaluate(DEEP_ERRORS_JS)
+            except PlaywrightError:
+                shown = []
+            if shown:
+                supervision.journal.note("Après le clic, le site affiche : " + " | ".join(shown)[:600])
+            # Seules les erreurs apparues avec le clic comptent : celles déjà là avant ne prouvent pas un refus.
+            already = set(before_click or [])
+            refused = [text for text in shown if text not in already and (text.startswith("invalide :")
+                       or any(word in application_adapters._fold(text)
+                              for word in ("champ est requis", "champ obligatoire", "is required", "required field")))]
+            try:
+                # Formulaire intact : même adresse, bouton toujours là et réponses toujours en place. Un site qui
+                # vide son formulaire après un envoi réussi rend ses champs requis « ng-invalid » : ce n'est
+                # alors pas un refus, et lever la garde ferait renvoyer la candidature.
+                intact = (submit.is_visible() and page.url == url_before
+                          and bool(plan["values"]) and not _verify_filled(form, plan))
+            except PlaywrightError:
+                intact = False
+            # Garde anti-doublon levée seulement sur preuve forte : erreur visible apparue avec le clic
+            # sur un formulaire intact. Sinon, vérification par l'utilisateur.
+            if refused and intact:
+                # Le formulaire est toujours là avec ses erreurs : le site a refusé l'envoi, rien n'est parti.
+                questions = page.evaluate(MISSING_QUESTIONS_JS)
+                db.clear_submit_clicked(attempt["id"])
+                supervision.journal.note("Envoi refusé par le site (champs requis manquants) : rien n'est parti.")
+                _intervention(attempt["id"], "page_validation_failed",
+                              "Le site a refusé l'envoi : des questions obligatoires restent sans réponse. "
+                              "Rien n'est parti ; réponds-y dans l'onglet puis clique « Reprendre ».",
+                              fields=[{"label": label, "reason": "question obligatoire sans réponse"}
+                                      for label in questions] or
+                                     [{"label": text, "reason": "erreur affichée par le site"} for text in refused],
+                              preview=_preview(plan), action="verify")
+                return None
             supervision.journal.note("Envoi cliqué, confirmation non reconnue : vérification demandée.")
             submission_unconfirmed(attempt["id"])
             return None
         supervision.journal.note(f"Confirmation reconnue par l'IA : {decision['understanding']}")
+    return _record_confirmation(page, attempt, provider, supervision)
+
+
+def _record_confirmation(page, attempt: dict, provider: str, supervision) -> str:
+    """Candidature partie : capture de la confirmation et adresse gardées comme preuves."""
+    proof = _proof_directory(attempt)
     supervision.journal.note("Candidature envoyée.")
     try:
         page.screenshot(path=str(proof / "confirmation.png"), full_page=True)

@@ -56,13 +56,13 @@ def test_motivation_validates_bounds_sources_language_and_cache(monkeypatch) -> 
 
 def test_motivation_rejects_unsourced_claim_and_bad_length(monkeypatch) -> None:
     monkeypatch.setattr(adapters.ai, "ask_ai", lambda *args: _motivation_result("fait absent"))
-    with pytest.raises(ValueError, match="élément du profil"):
+    with pytest.raises(ValueError, match="citer mot pour mot un passage du profil"):
         adapters.motivation_message(_candidate(), {"title": "Développeuse Python", "company": "Acme"}, "", "fr", 300)
     monkeypatch.setattr(adapters.ai, "ask_ai", lambda *args: _motivation_result(message="Acme. Poste. Oui."))
     with pytest.raises(ValueError, match="3 à 5 phrases"):
         adapters.motivation_message(_candidate(), {"title": "Poste", "company": "Acme"}, "", "fr", 300)
     monkeypatch.setattr(adapters.ai, "ask_ai", lambda *args: _motivation_result() | {"claims": []})
-    with pytest.raises(ValueError, match="élément du profil"):
+    with pytest.raises(ValueError, match="citer mot pour mot un passage du profil"):
         adapters.motivation_message(_candidate(), {"title": "Développeuse Python", "company": "Acme"}, "", "fr", 300)
 
 

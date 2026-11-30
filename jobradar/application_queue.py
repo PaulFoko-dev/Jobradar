@@ -10,6 +10,7 @@ from collections.abc import Callable
 from . import db
 
 LOGGER = logging.getLogger(__name__)
+DEFERRED_RETRY_S = 30.0  # nouvel essai si le délai différé ne peut pas être lu
 Handler = Callable[[dict], None]
 BROWSER_RETRY_DELAYS_S = (60, 180, 300)
 
@@ -86,10 +87,23 @@ class ApplicationQueue:
             time.sleep(0.01)
         return not self._wake.unfinished_tasks
 
+    def _next_token(self):
+        """Signal suivant ; une candidature remise en fin de file (étape humaine) réveille aussi la file à son tour."""
+        while True:
+            try:
+                delay = db.next_deferred_delay()
+            except Exception:  # noqa: BLE001 - base verrouillée, date illisible : la file ne s'arrête jamais
+                LOGGER.exception("Délai de la prochaine candidature différée illisible")
+                delay = DEFERRED_RETRY_S
+            try:
+                return self._wake.get(timeout=None if delay is None else delay + 0.5)
+            except queue.Empty:
+                self._wake.put(object())
+
     def _work(self) -> None:
         try:
             while not self._stop.is_set():
-                token = self._wake.get()
+                token = self._next_token()
                 try:
                     if token is None or self._stop.is_set():
                         continue

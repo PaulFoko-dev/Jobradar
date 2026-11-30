@@ -173,6 +173,17 @@
             <div class="kv" id="cMeta"></div>
           </div>
         </div>
+        <div class="crit-auto" id="cAutoApply">
+          <label class="switch-row">
+            <input type="checkbox" role="switch" id="cAaEnabled">
+            <span class="switch-ui" aria-hidden="true"></span>
+            <span><b>Auto-candidature pour cette recherche</b><small class="muted" id="cAaHint"></small></span>
+          </label>
+          <div class="auto-apply-fields">
+            <label class="inline">Score ≥ <input id="cAaMin" type="number" min="0" max="100" step="5" value="80"></label>
+            <label class="inline">au plus <input id="cAaLimit" type="number" min="1" max="50" step="1" value="10"> par jour</label>
+          </div>
+        </div>
         <div class="crit-actions">
           <button class="btn ghost" id="reanalyzeBtn">Ré-analyser</button>
           <button class="btn primary lg" id="saveRunBtn">Enregistrer et lancer la recherche →</button>
@@ -189,6 +200,7 @@
           <p id="rMeta" class="muted small"></p>
         </div>
         <div class="head-actions">
+          <button class="btn ghost danger" id="deleteSearchBtn">Supprimer</button>
           <button class="btn ghost" id="editBtn">Modifier les critères</button>
           <button class="btn primary" id="runBtn">↻ Actualiser maintenant</button>
         </div>
@@ -267,6 +279,7 @@
           <div class="segmented" id="aaFilter">
             <button data-v="all" class="on">Toutes</button><button data-v="todo">À finir</button>
             <button data-v="running">En cours</button><button data-v="sent">Envoyées</button>
+            <button data-v="stopped">Arrêtées</button><button data-v="archived">Archivées</button>
           </div>
         </div>
       </div>

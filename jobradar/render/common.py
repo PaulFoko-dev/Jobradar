@@ -152,6 +152,17 @@ def normalize_keyword(value: object) -> str:
     return " ".join(re.sub(r"[^a-z0-9+#]+", " ", text.casefold()).split())
 
 
+_RELOCATION_RE = re.compile(
+    r"\b(?:mobile|mobilit[ée]|relocat\w*|d[ée]m[ée]nag\w*|willing to (?:re)?locate|open to relocation)\b", re.I)
+
+
+def is_relocation(text: object) -> bool:
+    """Ligne d'en-tête déclarant une mobilité géographique (« Mobile à Nantes, France », « Mobilité : Lyon »).
+    Elle dépend de l'offre : elle n'est jamais recopiée du modèle, seule la mention vers le lieu du poste est écrite."""
+    value = compact_text(text)
+    return bool(value) and len(value.split()) <= 12 and bool(_RELOCATION_RE.search(value))
+
+
 def compact_text(value: object) -> str:
     return " ".join(string_value(value).split())
 

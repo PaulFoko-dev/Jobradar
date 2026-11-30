@@ -9,6 +9,7 @@ from functools import lru_cache
 
 import httpx
 
+from . import geo
 from .common import HEADERS, html_to_text, polite_pause, strip_contract_words
 
 APP_ID = "CSEKHVMS53"
@@ -77,11 +78,12 @@ def collect(criteria: dict, cfg: dict, known_urls: set, log) -> list[dict]:
                 continue
             radius_km = max(int(loc.get("radius_km") or 0), 60 if loc.get("kind") in ("region", "country") else 25)
             if loc.get("kind") == "country":
-                radius_km = 1000
-            for q in queries:
+                # La France entière depuis son centre ; à l'étranger, sans déborder sur les pays voisins.
+                radius_km = 1000 if geo.is_france(loc) else 350
+            for q in geo.queries_for(loc, queries):
                 body = {
                     "query": q,
-                    "hitsPerPage": cfg["results_per_query"],
+                    "hitsPerPage": cfg["results_per_query"] * 2,  # une seule requête : plus de résultats sans coût
                     "aroundLatLng": f"{coords[0]}, {coords[1]}",
                     "aroundRadius": radius_km * 1000,
                     "numericFilters": [f"published_at_timestamp>{since}"],

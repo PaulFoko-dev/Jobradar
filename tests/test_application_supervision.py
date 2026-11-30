@@ -4,6 +4,7 @@ from __future__ import annotations
 import http.server
 import json
 import threading
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -81,6 +82,49 @@ def test_validate_keeps_only_actions_of_the_closed_set_on_existing_elements() ->
     assert [(item["type"], item["id"]) for item in decision["actions"]] == [
         ("click", 1), ("fill", 2), ("select", 3), ("upload", 4)]
     assert len(decision["rejected"]) == 5
+
+
+def test_validate_never_overwrites_a_field_already_filled_by_the_site() -> None:
+    # Bloc « Expérience » pré-rempli par le site depuis le CV (AFD/Cornerstone) : son intitulé reste intact.
+    snap = _snap({"tag": "input", "type": "text", "label": "Position *", "filled": True},
+                 {"tag": "input", "type": "text", "label": "City"})
+    raw = _decision({"type": "fill", "id": 1, "source": "current_position"}, {"type": "fill", "id": 2, "source": "city"})
+
+    decision = application_supervisor.validate(raw, snap, application_supervisor.profile_values(CANDIDATE)
+                                               | {"current_position": "Élève ingénieur"})
+
+    assert [item["id"] for item in decision["actions"]] == [2]
+    assert decision["rejected"][0]["reason"] == "champ déjà rempli"
+
+
+def test_long_document_names_are_shortened_for_sites_that_cap_them() -> None:
+    from jobradar import private_io, tailoring
+
+    assert private_io.upload_name("Paul_FOKO_Lettre_Agence_Francaise_de_Developpem.pdf") == \
+        "Paul_FOKO_Lettre_Agence_Francaise_de_Deve.pdf"
+    assert private_io.upload_name("Paul_FOKO_CV_EY.pdf") == "Paul_FOKO_CV_EY.pdf"
+    name = tailoring._base_name({"company": "Agence Française de Développement AFD"}, {"full_name": "Paul FOKO"},
+                                "lettre")
+    assert name.startswith("Paul_FOKO_Lettre_Agence") and len(name + ".docx") <= 45
+    # Nom du candidat très long : CV et lettre restent distincts et tiennent dans la limite.
+    identity = {"full_name": "Jean-Baptiste Alexandre de La Rochefoucauld"}
+    cv, letter = (tailoring._base_name({"company": "EY"}, identity, kind) for kind in ("cv", "lettre"))
+    assert cv != letter and "_CV_" in cv and "_Lettre_" in letter
+    assert len(private_io.upload_name(letter + ".pdf")) <= 45 and letter + ".pdf" == private_io.upload_name(letter + ".pdf")
+
+
+def test_step_button_that_submits_is_recognised_as_a_submission(tmp_path) -> None:
+    from playwright.sync_api import sync_playwright
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        page = browser.new_page()
+        page.set_content("<h2>Consultant(e) stagiaire</h2><p>Thank you for submitting your application!</p>")
+        assert application_browser._step_was_submission(page)
+        # Une étape suivante qui remercie en en-tête mais affiche encore des champs n'est pas un envoi.
+        page.set_content("<p>Thank you for submitting your application so far.</p><input type=text name=q>")
+        assert not application_browser._step_was_submission(page)
+        browser.close()
 
 
 def test_validate_refuses_sensitive_fields_and_non_consent_checkboxes() -> None:
@@ -619,7 +663,8 @@ def test_click_without_effect_stops_instead_of_looping(client, site, supervised_
     assert saved["intervention"]["kind"] == "no_progress", saved
     assert "Analyse de l'IA" in saved["intervention"]["message"]
     # Une attente de chargement (page minuscule), une seconde chance (clic trop tôt, bandeau), puis arrêt.
-    assert len(calls) == 5 and calls[-1]["indices_du_programme"]["clic_precedent_sans_effet"] is True
+    # L'attente et le constat « rien n'a changé » se font sur l'instantané seul : aucun appel IA jeté.
+    assert len(calls) == 3 and calls[-1]["indices_du_programme"]["clic_precedent_sans_effet"] is True
     assert "Le clic n'a rien changé" in _journal(attempt)
 
 
@@ -692,6 +737,53 @@ def test_unfinished_account_creation_is_parked_and_resumed_from_its_tab(client, 
     context = type("Context", (), {"pages": [mine, other]})()
     assert application_browser._resume_page(context, queued) is mine and mine.front
     assert application_browser._resume_page(context, {"application_id": -1, "intervention": None}) is None
+
+
+def test_unfinished_human_step_goes_to_the_back_of_the_queue_without_blocking(client, site, supervised_browser,
+                                                                            monkeypatch) -> None:
+    _scripted_ai(monkeypatch)
+    settings = application_browser.config.browser_settings()
+    monkeypatch.setattr(application_browser.config, "browser_settings", lambda: settings | {"human_wait_minutes": 30})
+    monkeypatch.setattr(application_browser, "HUMAN_GRACE_S", 1)
+    monkeypatch.setattr(application_browser, "ROTATION_GRACE_S", 1)
+    attempt = _claimed_attempt(client, f"{site}/compte-en-cours")
+    started = time.monotonic()
+
+    application_browser.process(attempt)
+
+    # Aucune attente de 30 min : la candidature est remise en file, onglet noté, et la file continue.
+    assert time.monotonic() - started < 60
+    saved = db.get_application_attempt(attempt["id"])
+    assert saved["status"] == "queued", saved["intervention"]
+    assert saved["intervention"]["kind"] == "waiting_user" and saved["intervention"]["deferred"] is True
+    assert saved["intervention"]["resume_url"] == f"{site}/compte-en-cours"
+    assert saved["not_before_utc"] and saved["queued_at_utc"]
+    assert db.next_deferred_delay() > 0
+    assert "remise en fin de file" in _journal(attempt) and not _Site.posts
+
+    # Pas encore son tour : une autre offre mise en file ensuite passe avant elle.
+    other = _claimed_attempt(client, f"{site}/compte-en-cours?autre=1")
+    assert other is not None and other["id"] != attempt["id"]
+    db.transition_application_attempt(other["id"], expected={"running"}, status="cancelled")
+
+    # Son tour venu, l'étape n'est toujours pas faite : de nouveau en fin de file, sans repartir de zéro.
+    with db.connect() as c:
+        c.execute("UPDATE application_attempts SET not_before_utc='2000-01-01T00:00:00Z' WHERE id=?", (attempt["id"],))
+    again = db.claim_next_application_attempt()
+    assert again["id"] == attempt["id"]
+    application_browser.process(again)
+    resaved = db.get_application_attempt(attempt["id"])
+    assert resaved["status"] == "queued" and resaved["not_before_utc"] > "2000-01-01"
+    assert resaved["intervention"]["waiting_since"] == saved["intervention"]["waiting_since"]
+    assert _journal(attempt).count("En attente de toi") == 1  # une seule demande, pas une par passage
+
+    # Attente totale dépassée : mise de côté pour de bon, avec le bouton « Reprendre ».
+    monkeypatch.setattr(application_browser.config, "browser_settings", lambda: settings | {"human_wait_minutes": 0})
+    with db.connect() as c:
+        c.execute("UPDATE application_attempts SET not_before_utc='2000-01-01T00:00:00Z' WHERE id=?", (attempt["id"],))
+    application_browser.process(db.claim_next_application_attempt())
+    final = db.get_application_attempt(attempt["id"])
+    assert final["status"] == "needs_user" and final["intervention"]["action"] == "resume"
 
 
 class _Tab:
@@ -884,3 +976,253 @@ def test_listbox_question_is_asked_then_answered_from_the_user(client, site, sup
 
     assert db.get_application_attempt(attempt["id"])["status"] == "submitted", _journal(attempt)
     assert _Site.posts == [("/envoi-json", b"No")]
+
+
+SHADOW_FORM = """<main><oc-form><spl-input label="Prénom" required></spl-input><spl-input label="Nom" required></spl-input>
+<spl-input label="E-mail" required type="email"></spl-input><spl-dropzone browselabel="Déposer votre CV" required></spl-dropzone>
+<spl-button><span>Suivant</span></spl-button></oc-form></main>
+<script>
+customElements.define('spl-input', class extends HTMLElement { connectedCallback() { if (this.shadowRoot) return;
+  this.attachShadow({mode: 'open'}).innerHTML = `<input type="${this.getAttribute('type') || 'text'}">`; } });
+customElements.define('spl-dropzone', class extends HTMLElement { connectedCallback() { if (this.shadowRoot) return;
+  this.attachShadow({mode: 'open'}).innerHTML = '<input type="file" style="display:none"><span>Déposer</span>'; } });
+customElements.define('spl-button', class extends HTMLElement { connectedCallback() { if (this.shadowRoot) return;
+  this.attachShadow({mode: 'open'}).innerHTML = '<button><slot></slot></button>'; } });
+</script>"""
+
+
+def test_web_component_form_in_shadow_dom_is_seen_filled_and_verified(tmp_path) -> None:
+    from playwright.sync_api import sync_playwright
+
+    from jobradar import application_adapters, application_browser, application_supervisor
+
+    cv = tmp_path / "Paul_FOKO_CV_SIA.pdf"
+    cv.write_bytes(b"%PDF-1.4")
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        page = browser.new_page()
+        page.set_content(SHADOW_FORM)
+        snap = page.evaluate(application_supervisor.SNAPSHOT_JS, 80)
+        labels = {item["label"] for item in snap["elements"]}
+        assert {"Prénom", "Nom", "E-mail", "Déposer votre CV"} <= labels
+        step = next(item["id"] for item in snap["elements"] if item["text"] == "Suivant")
+        decision = {"page_kind": "multi_step_form", "actions": [
+            {"type": "click", "id": step, "purpose": "next_step", "source": "", "option": "", "reason": ""}]}
+        match = application_browser._ai_form(page, decision, snap)
+        assert match is not None
+        plan = application_adapters.fill_plan(match.fields, {"identity": {"full_name": "Paul FOKO", "email": "p@x.fr"}},
+                                               {"cv": str(cv)})
+        assert {item["label"]: item["value"] for item in plan["values"]} == {
+            "Prénom": "Paul", "Nom": "FOKO", "E-mail": "p@x.fr", "Déposer votre CV": str(cv)}
+        form = page.locator("[data-jobradar-form]")
+        assert application_browser._fill(form, plan) == []
+        assert application_browser._verify_filled(form, plan) == []
+        browser.close()
+
+
+WORKDAY_SOURCE = """<div data-automation-id="multiSelectContainer"><input id="source--source"
+ data-uxi-widget-type="selectinput" enterkeyhint="search"><div id="out"></div>
+<div data-automation-id="promptAriaInstruction" id="sel">0 items selected</div></div>
+<script>
+const input = document.getElementById('source--source');
+input.addEventListener('keydown', event => { if (event.key !== 'Enter') return; setTimeout(() => {
+  document.getElementById('out').innerHTML = '<div data-automation-id="promptOption">Job Board</div>'
+    + '<div data-automation-id="promptOption">LinkedIn</div>';
+  document.querySelectorAll('[data-automation-id=promptOption]').forEach(option => option.onclick = () => {
+    document.getElementById('sel').textContent = '1 item selected'; input.value = '';
+    document.getElementById('out').innerHTML = ''; });
+}, 400); });
+</script>"""
+
+
+def test_workday_search_prompt_is_chosen_after_enter_and_verified_by_its_counter() -> None:
+    from playwright.sync_api import sync_playwright
+
+    from jobradar import application_browser
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        page = browser.new_page()
+        page.set_content(WORKDAY_SOURCE)
+        plan = {"values": [{"selector": "#source--source", "value": "LinkedIn", "kind": "text",
+                            "label": "How Did You Hear About Us?"}]}
+        assert application_browser._fill(page, plan) == []
+        assert plan["values"][0]["chosen"] == "LinkedIn"
+        assert application_browser._verify_filled(page, plan) == []
+        browser.close()
+
+
+def test_city_suggestion_in_shadow_dom_picks_the_city_itself() -> None:
+    from playwright.sync_api import sync_playwright
+
+    from jobradar import application_browser
+
+    assert application_browser.best_option("Meaux", ["Meaux-la-Montagne", "Meaux, Île-de-France, France"]) \
+        == "Meaux, Île-de-France, France"
+    # Structure SmartRecruiters : le texte de l'option est projeté par un <slot> depuis spl-select-option.
+    html = """<spl-autocomplete></spl-autocomplete><script>
+    customElements.define('spl-select-option', class extends HTMLElement { connectedCallback() { if (this.shadowRoot) return;
+      this.attachShadow({mode: 'open'}).innerHTML = '<div role="option"><slot></slot></div>'; } });
+    customElements.define('spl-autocomplete', class extends HTMLElement { connectedCallback() { if (this.shadowRoot) return;
+      const root = this.attachShadow({mode: 'open'});
+      root.innerHTML = '<input role="combobox" aria-autocomplete="list"><div role="listbox" id="lst"></div>';
+      const input = root.querySelector('input');
+      input.addEventListener('input', () => setTimeout(() => {
+        root.getElementById('lst').innerHTML = '<spl-select-option>Meaux-la-Montagne</spl-select-option>'
+          + '<spl-select-option>Meaux, Île-de-France, France</spl-select-option>';
+        root.querySelectorAll('spl-select-option').forEach(option => option.addEventListener('click', () => {
+          input.value = option.textContent; }));
+      }, 300)); } });
+    </script>"""
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        page = browser.new_page()
+        page.set_content(html)
+        field = page.locator("spl-autocomplete input")
+        field.fill("Meaux")
+        assert application_browser._choose_combobox_option(field, "Meaux") == "Meaux, Île-de-France, France"
+        assert field.input_value() == "Meaux, Île-de-France, France"
+        browser.close()
+
+
+def test_a_page_read_during_a_redirect_waits_for_the_load_instead_of_failing() -> None:
+    from jobradar.application_supervisor import settled
+
+    class Page:
+        reads = 0
+
+        def wait_for_load_state(self, *_args, **_kwargs) -> None:
+            pass
+
+        def wait_for_timeout(self, _ms) -> None:
+            pass
+
+    page = Page()
+
+    def read() -> str:
+        page.reads += 1
+        if page.reads < 3:
+            raise RuntimeError("Page.content: Unable to retrieve content because the page is navigating")
+        return "<html></html>"
+
+    assert settled(page, read) == "<html></html>" and page.reads == 3
+    page.reads = -10
+    try:
+        settled(page, read)
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("une navigation sans fin doit finir par échouer")
+
+
+def test_resume_dropzone_without_file_input_gets_the_cv_through_the_file_chooser(tmp_path) -> None:
+    from playwright.sync_api import sync_playwright
+
+    from jobradar import application_browser
+
+    cv = tmp_path / "Paul_FOKO_CV_SIA.pdf"
+    cv.write_bytes(b"%PDF-1.4")
+    html = """<oc-apply-with-resume><spl-dropzone data-test="apply-with-resume-container"></spl-dropzone></oc-apply-with-resume>
+    <oc-resume-upload><spl-dropzone data-test="resume-upload"></spl-dropzone></oc-resume-upload><p id="got">aucun</p>
+    <script>customElements.define('spl-dropzone', class extends HTMLElement { connectedCallback() {
+      this.attachShadow({mode: 'closed'}).innerHTML = '<div style="width:200px;height:60px">Déposer</div>';
+      this.addEventListener('click', () => { const input = document.createElement('input'); input.type = 'file';
+        input.onchange = () => { document.getElementById('got').textContent = this.dataset.test + ':' + input.files[0].name; };
+        input.click(); }); } });</script>"""
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        page = browser.new_page()
+        page.set_content(html)
+        assert application_browser._upload_through_chooser(page, str(cv)) == '[data-test="resume-upload"]'
+        assert page.inner_text("#got") == "resume-upload:Paul_FOKO_CV_SIA.pdf"  # jamais le pré-remplissage
+        browser.close()
+
+
+def test_tab_is_found_again_after_moving_to_another_site(client, site) -> None:
+    from playwright.sync_api import sync_playwright
+
+    from jobradar import application_browser
+
+    attempt = _claimed_attempt(client, f"{site}/interesse")
+    (archive.directory_of(attempt["application_id"]) / "envoi").mkdir(exist_ok=True)
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        context = browser.new_context()
+        mine = context.new_page()
+        mine.goto(f"{site}/interesse")
+        application_browser._claim_tab(mine, attempt)
+        # Le « Postuler » mène à un autre site (JobTeaser → Yello) ; un doublon de l'offre est ouvert à côté.
+        mine.goto("data:text/html,<h1>Formulaire sur un autre domaine</h1>")
+        duplicate = context.new_page()
+        duplicate.goto(f"{site}/interesse")
+        assert application_browser._resume_page(context, attempt) is mine
+        browser.close()
+
+
+def test_successfactors_cv_menu_reveals_its_file_input_on_click(tmp_path) -> None:
+    from playwright.sync_api import sync_playwright
+
+    from jobradar import application_browser
+
+    cv = tmp_path / "Paul_FOKO_CV_ALSTOM.pdf"
+    cv.write_bytes(b"%PDF-1.4")
+    # Reproduction du champ CV SuccessFactors (Alstom) : aucun <input type=file> avant le clic sur « + ».
+    html = """<div class="RCMFormField attachmentField"><label class="rcmFormFieldLabel">* Resume / CV</label>
+      <div role="button" class="attachmentLabel displayNone">Upload a CV</div>
+      <span role="button" class="addAttachments" style="display:inline-block;width:20px;height:20px">+</span></div>
+    <div class="RCMFormField attachmentField"><label class="rcmFormFieldLabel">Lettre de motivation</label>
+      <span role="button" class="addAttachments" style="display:inline-block;width:20px;height:20px">+</span></div>
+    <p id="got">aucun</p><div id="menu"></div>
+    <script>document.querySelectorAll('.addAttachments').forEach((plus, index) => plus.onclick = () => {
+      const input = document.createElement('input'); input.type = 'file'; input.className = 'fileUpload';
+      input.onchange = () => { document.getElementById('got').textContent = index + ':' + input.files[0].name; };
+      document.getElementById('menu').replaceChildren(input); });</script>"""
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        page = browser.new_page()
+        page.set_content(html)
+        assert application_browser._upload_through_chooser(page, str(cv)).startswith(".attachmentField")
+        assert page.inner_text("#got") == "0:Paul_FOKO_CV_ALSTOM.pdf"  # le champ CV, pas celui de la lettre
+        browser.close()
+
+
+def test_file_widget_initialised_on_click_receives_the_file_like_a_person(tmp_path) -> None:
+    from playwright.sync_api import sync_playwright
+
+    from jobradar import application_browser
+
+    cv = tmp_path / "Paul_FOKO_CV_EY.pdf"
+    cv.write_bytes(b"%PDF-1.4")
+    # Widget « Jasny fileupload » (Yello/EY) : il n'écoute le champ qu'après un premier clic sur son bloc.
+    html = """<div data-provides="fileupload"><span class="btn-file" style="position:relative;display:inline-block">
+      Sélectionner un document<input id="cv" type="file" style="position:absolute;inset:0;opacity:0"></span>
+      <span id="preview"></span></div>
+    <script>const box = document.querySelector('[data-provides]');
+      box.addEventListener('click', () => { if (box.dataset.ready) return; box.dataset.ready = '1';
+        document.getElementById('cv').addEventListener('change', e =>
+          document.getElementById('preview').textContent = e.target.files[0].name); });</script>"""
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        page = browser.new_page()
+        page.set_content(html)
+        application_browser._set_file(page, page.locator("#cv"), str(cv))
+        assert page.inner_text("#preview") == "Paul_FOKO_CV_EY.pdf"
+        browser.close()
+
+
+def test_a_standard_answer_is_only_used_for_its_own_question(tmp_path, monkeypatch) -> None:
+    from jobradar import application_supervisor, config, playbooks
+
+    match = application_supervisor.answer_matches
+    assert match("Quelle est votre date de disponibilité estimée ?", "Date de disponibilité")
+    assert not match("Quel est votre plus haut niveau de diplôme obtenu ?",
+                     "Validation J'accepte que mes coordonnées soient collectées")
+    assert not match("Combien d'années d'expérience professionnelle avez-vous ?", "Poste actuel")
+    assert not match("Comment avez-vous entendu parler de Sia ?", "Date de disponibilité")
+    catalog = application_supervisor._profile_catalog({"answer_1": "Oui", "answer_1_question": "Permis B ?"})
+    assert catalog == [{"key": "answer_1", "type": "text", "available": True, "question": "Permis B ?"}]
+    # La mémoire d'un site ne retient jamais une réponse type : sa numérotation change avec le profil.
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    (tmp_path / "profil").mkdir()
+    playbooks.remember("https://jobs.smartrecruiters.com/x", {"Niveau de diplôme": "answer_2", "Ville": "city"})
+    assert playbooks._load() == {"jobs.smartrecruiters.com": {"ville": "city"}}

@@ -388,3 +388,23 @@ def test_single_column_with_right_aligned_dates_is_not_split(tmp_path: Path) -> 
     path.write_bytes(pdf)
     assert len(pdf_layout.analyze(path)["columns"]) == 1
     assert pdf_layout.column_text(path) is None
+
+
+def test_template_mobility_line_follows_the_offer_location() -> None:
+    from jobradar.render.layout_html import contact_lines
+    from jobradar.render.pdf_layout import _contact_kind
+
+    assert _contact_kind("Mobile à Nantes, France", None) == "mobility"
+    assert _contact_kind("Mobile à Nantes, France", "") == "mobility"
+    assert _contact_kind("Permis B", None) == "declaration"
+    spec = {"lines": [{"kind": "email", "text": "a@b.fr"},
+                      {"kind": "other", "text": "Mobile à Nantes, France", "icon": ""},  # ancien import
+                      {"kind": "mobility", "text": "Permis B"}]}
+    identity = {"email": "camille@exemple.fr", "city": "Meaux"}
+    # Offre dans la zone : la ligne du modèle, qui nommerait un autre lieu, disparaît ; la déclaration reste.
+    texts = [text for _, text, _ in contact_lines(spec, identity, "fr", keep_other=True)]
+    assert not any("Nantes" in text for text in texts) and "Permis B" in texts
+    # Offre hors zone à Paris : la mention vers le lieu du poste prend la place de la ligne du modèle.
+    lines = contact_lines(spec, identity | {"mobility": "Mobilité : Paris"}, "fr", keep_other=True)
+    assert ("mobility", "Mobilité : Paris", "") in lines
+    assert not any("Nantes" in text for _, text, _ in lines)
